@@ -5,6 +5,7 @@ const path = require('path');
 const crypto = require('crypto');
 const multer = require('multer');
 const ExcelJS = require('exceljs');
+const compression = require('compression');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -12,14 +13,19 @@ const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
+app.use(compression()); // gzip 压缩响应，显著降低传输体积（app.js/JSON）
 app.use(express.json({ limit: '5mb' }));
-app.use(express.static(path.join(__dirname, 'public')));
+app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }); // 接口数据不缓存，避免拿到旧数据
+app.use(express.static(path.join(__dirname, 'public'), { maxAge: '5m', etag: true }));
 
 /* ---------------- 数据层 ---------------- */
 function pad(n) { return String(n).padStart(2, '0'); }
+/* 统一按北京时间（UTC+8）取“今天”，不依赖容器时区（Docker 默认 UTC 会导致 0–8 点算成昨天） */
+const CN_OFFSET = 8 * 3600 * 1000;
+function cnNow() { return new Date(Date.now() + CN_OFFSET); }
 function todayISO() {
-  const d = new Date();
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const d = cnNow();
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 function uid(prefix) {
   return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -261,8 +267,8 @@ function paginate(list, req, res) {
 /* ---------------- 统计 ---------------- */
 function stats() {
   const today = todayISO();
-  const now = new Date();
-  const monthPrefix = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
+  const now = cnNow();
+  const monthPrefix = `${now.getUTCFullYear()}-${pad(now.getUTCMonth() + 1)}`;
   const monthOrders = db.prescriptions.filter((p) => String(p.date).startsWith(monthPrefix));
   const todayOrders = db.prescriptions.filter((p) => p.date === today);
   const sum = (arr) => arr.reduce((s, p) => s + Number(p.amount || 0), 0);
@@ -270,7 +276,7 @@ function stats() {
   const days = [];
   for (let i = 6; i >= 0; i--) {
     const d = new Date(now.getTime() - i * 86400000);
-    const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    const key = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
     const list = db.prescriptions.filter((p) => p.date === key);
     days.push({ date: key.slice(5), amount: sum(list), count: list.length });
   }
@@ -332,7 +338,7 @@ function lanUrls() {
 }
 
 /* 健康检查：不返回任何业务数据，供 Docker / 负载均衡探活 */
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.0', time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.1', time: new Date().toISOString() }));
 
 app.post('/api/login', (req, res) => {
   const { password } = req.body || {};
@@ -873,6 +879,7 @@ app.get('/api/members/:id', (req, res) => {
 app.post('/api/members', (req, res) => {
   const b = req.body || {};
   if (!b.name) return res.status(400).json({ error: '姓名必填' });
+  if (b.customerId && !customerById(b.customerId)) return res.status(404).json({ error: '客户不存在' });
   let customerId = b.customerId || '';
   if (!customerId && b.phone) { const c = db.customers.find((x) => normalizePhone(x.phone) === normalizePhone(b.phone)); if (c) customerId = c.id; }
   if (!customerId) {
@@ -897,9 +904,13 @@ app.put('/api/members/:id', (req, res) => {
 app.delete('/api/members/:id', (req, res) => {
   const i = db.members.findIndex((m) => m.id === req.params.id);
   if (i < 0) return res.status(404).json({ error: '会员不存在' });
+  const mid = req.params.id;
   db.members.splice(i, 1);
-  db.memberCards = db.memberCards.filter((c) => c.customerId !== req.params.id && c.memberId !== req.params.id);
-  db.memberTxns = db.memberTxns.filter((t) => t.memberId !== req.params.id);
+  db.memberCards = db.memberCards.filter((c) => c.memberId !== mid);
+  db.memberTxns = db.memberTxns.filter((t) => t.memberId !== mid);
+  db.couponGrants = db.couponGrants.filter((g) => g.memberId !== mid);
+  // 配镜记录保留（财务凭证），仅解除会员关联，避免报表把已删会员的消费算进会员占比
+  db.prescriptions.forEach((p) => { if (p.memberId === mid) p.memberId = ''; });
   saveDB(); res.json({ ok: true });
 });
 app.post('/api/members/:id/recharge', (req, res) => {
@@ -946,7 +957,7 @@ app.get('/api/members-report', (req, res) => {
   const lvMap = {}; members.forEach((m) => { lvMap[m.levelName] = (lvMap[m.levelName] || 0) + 1; });
   const levelDist = Object.entries(lvMap).map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value);
   const expiring = db.memberCards.filter((c) => c.expireDate && c.expireDate <= horizon && c.usedTimes < c.totalTimes)
-    .map((c) => ({ ...c, memberName: (memberById(c.memberId) || {}).name || '', daysLeft: diffDays(today, c.expireDate) })).sort((a, b) => a.dueDate - b.dueDate || a.expireDate.localeCompare(b.expireDate));
+    .map((c) => ({ ...c, memberName: (memberById(c.memberId) || {}).name || '', daysLeft: diffDays(today, c.expireDate) })).sort((a, b) => a.daysLeft - b.daysLeft);
   const sleeping = members.filter((m) => {
     const ps = db.prescriptions.filter((p) => p.memberId === m.id);
     const last = ps.map((p) => p.date).sort().pop() || '';
@@ -1188,7 +1199,14 @@ app.delete('/api/customers/:id', (req, res) => {
   if (idx < 0) return res.status(404).json({ error: '客户不存在' });
   const has = db.prescriptions.some((p) => p.customerId === req.params.id);
   if (has) return res.status(400).json({ error: '该客户还有配镜记录，请先删除配镜记录' });
-  db.customers.splice(idx, 1); saveDB(); res.json({ ok: true });
+  const id = req.params.id;
+  db.customers.splice(idx, 1);
+  db.customers.forEach((c) => { if (c.referredBy === id) c.referredBy = ''; }); // 清理推荐人悬空引用
+  db.refractiveRecords = db.refractiveRecords.filter((r) => r.customerId !== id); // 屈光档案
+  db.followUps = db.followUps.filter((f) => f.customerId !== id); // 回访记录
+  db.referralRewards = db.referralRewards.filter((w) => w.referrerId !== id && w.referredCustomerId !== id); // 转介奖励
+  db.members.forEach((m) => { if (m.customerId === id) m.customerId = ''; }); // 会员保留（涉及余额），仅解除关联
+  saveDB(); res.json({ ok: true });
 });
 
 /* 批量删除客户：仍有配镜记录的客户跳过（与单条删除规则一致） */
@@ -1198,7 +1216,13 @@ app.post('/api/customers/batch-delete', (req, res) => {
   const set = new Set(ids);
   const hasOrder = new Set(db.prescriptions.map((p) => p.customerId));
   const before = db.customers.length;
+  const removed = new Set(db.customers.filter((c) => set.has(c.id) && !hasOrder.has(c.id)).map((c) => c.id));
   db.customers = db.customers.filter((c) => !set.has(c.id) || hasOrder.has(c.id));
+  db.customers.forEach((c) => { if (removed.has(c.referredBy)) c.referredBy = ''; }); // 清理推荐人悬空引用
+  db.refractiveRecords = db.refractiveRecords.filter((r) => !removed.has(r.customerId));
+  db.followUps = db.followUps.filter((f) => !removed.has(f.customerId));
+  db.referralRewards = db.referralRewards.filter((w) => !removed.has(w.referrerId) && !removed.has(w.referredCustomerId));
+  db.members.forEach((m) => { if (removed.has(m.customerId)) m.customerId = ''; }); // 会员保留（涉及余额），仅解除关联
   const deleted = before - db.customers.length;
   saveDB(); res.json({ ok: true, deleted, skipped: ids.length - deleted });
 });
@@ -1494,7 +1518,11 @@ app.post('/api/import', upload.single('file'), async (req, res) => {
 
       let c = null;
       if (phone) c = db.customers.find((x) => normalizePhone(x.phone) === phone);
-      if (!c) c = db.customers.find((x) => x.name === name && normalizePhone(x.phone) === phone && phone);
+      // 无电话时按「姓名 + 学校」匹配，避免同一客户多行导入被拆成多个档案
+      if (!c) {
+        const school = String(get('学校') || '').trim();
+        c = db.customers.find((x) => x.name === name && !normalizePhone(x.phone) && (!school || !x.school || String(x.school).trim() === school));
+      }
       if (!c) {
         c = {
           id: uid('c_'), name, gender: String(get('性别') || ''), age: get('年龄') || '', phone,
@@ -1541,8 +1569,8 @@ app.post('/api/import', upload.single('file'), async (req, res) => {
 
 /* ---------------- 数据维护：备份 / 清空演示数据 ---------------- */
 function localStamp() {
-  const d = new Date();
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const d = cnNow();
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 }
 
 app.get('/api/backup', (req, res) => {
@@ -1569,11 +1597,15 @@ app.post('/api/admin/clear-demo', (req, res) => {
     db.memberTxns = [];
     db.couponGrants = [];
     db.followUps = [];
+    db.refractiveRecords = [];
+    db.families = [];
+    db.referralRewards = [];
     if (scope === 'all') {
       db.staff = [];
       db.coupons = [];
       db.activities = [];
     }
+    _cacheEpoch++; // 清空后使随访建议/生命周期/RFM/LTV 缓存立即失效
     fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
     res.json({ ok: true, scope, backup: path.basename(backup), backupPath: backup });
   } catch (e) {

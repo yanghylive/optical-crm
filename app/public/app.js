@@ -15,6 +15,7 @@ const state = {
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+let _bootCache = null; // 首次启动已取过 bootstrap，工作台复用一次，避免重复请求
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
 const money = (n) => '¥' + Number(n || 0).toLocaleString('zh-CN', { maximumFractionDigits: 0 });
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
@@ -145,6 +146,7 @@ const routes = {
 async function route() {
   const name = (location.hash.replace('#/', '') || 'dashboard').split('?')[0];
   const r = routes[name] || routes.dashboard;
+  if (name !== 'dashboard') _bootCache = null; // 只有首屏工作台复用启动缓存
   setNav(name);
   setHeader(r.title, r.sub);
   $('#topActions').innerHTML = '';
@@ -159,7 +161,9 @@ async function route() {
 
 /* ---------------- 工作台 ---------------- */
 async function renderDashboard() {
-  const [boot, lc] = await Promise.all([api('/api/bootstrap'), api('/api/lifecycle-stats')]);
+  const bootReq = _bootCache ? Promise.resolve(_bootCache) : api('/api/bootstrap');
+  const [boot, lc] = await Promise.all([bootReq, api('/api/lifecycle-stats')]);
+  _bootCache = null;
   state.settings = boot.settings;
   state.lanUrls = boot.lanUrls || [];
   state.stats = boot.stats;
@@ -328,16 +332,17 @@ function bindPager(id, pg, onChange) {
 async function renderPrescriptions() {
   const params = new URLSearchParams(Object.fromEntries(Object.entries(filter).filter(([, v]) => v)));
   params.set('page', pPage.page); params.set('pageSize', pPage.pageSize);
-  const [resp, customers, staff, members] = await Promise.all([
+  const [resp, custResp, staff, members] = await Promise.all([
     api('/api/prescriptions?' + params),
-    api('/api/customers'),
+    api('/api/customers?pageSize=50'), // 性能：只取最近 50 位，表单内按需服务端搜索
     api('/api/staff'),
     api('/api/members'),
   ]);
   const list = resp.items || resp;
   pPage.total = resp.total != null ? resp.total : list.length;
   state.prescriptions = list;
-  state.customers = customers;
+  state.customers = custResp.items || custResp;
+  state.customersTotal = custResp.total != null ? custResp.total : state.customers.length;
   state.staff = staff;
   state.members = members;
 
@@ -507,7 +512,9 @@ function bindRowActions() {
 /* ---------------- 配镜表单 ---------------- */
 function openPrescriptionForm(p = null) {
   const isEdit = !!p;
-  const customers = state.customers;
+  let customers = (state.customers || []).slice();
+  let customersTotal = state.customersTotal != null ? state.customersTotal : customers.length;
+  const seenCustomers = new Map(customers.map((c) => [c.id, c]));
   const s = state.settings;
   const sources = s.sources || [];
   const categories = s.categories || [];
@@ -643,28 +650,44 @@ function openPrescriptionForm(p = null) {
     newFields.style.display = isNew ? '' : 'none';
     summary.style.display = isNew ? 'none' : 'flex';
     if (!isNew) {
-      const c = customers.find((x) => x.id === customerSelect.value);
+      const c = seenCustomers.get(customerSelect.value);
       summary.innerHTML = c ? `<span>客户：<b>${esc(c.name)}</b></span><span>电话：${esc(c.phone || '—')}</span><span>历史消费：<b>${money(c.totalAmount)}</b>（${c.orderCount} 次）</span><span>来源：${esc(c.source || '—')}</span>` : '';
     }
   }
-  // 老客户筛选：按姓名/电话/学校/来源过滤下拉选项，当前选中项始终保留
+  // 老客户选择：初始只加载最近 50 位，输入关键字时服务端搜索（避免一次加载全部客户）
   const customerSearch = $('#pCustomerSearch', root);
   const customerCount = $('#pCustomerCount', root);
-  function filterCustomerOptions() {
+  function renderCustomerOptions() {
     if (!customerSelect) return;
-    const q = (customerSearch ? customerSearch.value : '').trim().toLowerCase();
-    const matched = customers.filter((c) => !q || [c.name, c.phone, c.school, c.source].join(' ').toLowerCase().includes(q));
     const keepId = customerSelect.value;
-    const keep = keepId !== '__new__' && !matched.some((c) => c.id === keepId) ? customers.find((c) => c.id === keepId) : null;
-    const opts = keep ? [keep, ...matched] : matched;
+    const keep = keepId !== '__new__' ? seenCustomers.get(keepId) : null;
+    const opts = keep && !customers.some((c) => c.id === keep.id) ? [keep, ...customers] : customers;
     customerSelect.innerHTML = '<option value="__new__">＋ 新客户（首次到店）</option>' + opts.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} · ${esc(c.phone || '无电话')} · ${esc(c.source || '未填来源')}</option>`).join('');
     customerSelect.value = keepId;
-    if (customerCount) customerCount.textContent = q ? `筛选出 ${matched.length} 位老客户` : `共 ${customers.length} 位老客户，输入关键字可筛选`;
+    if (customerCount) {
+      const q = (customerSearch ? customerSearch.value : '').trim();
+      customerCount.textContent = q
+        ? `筛选出 ${customersTotal} 位老客户${customersTotal > customers.length ? `，显示前 ${customers.length} 位，可继续输入缩小范围` : ''}`
+        : `共 ${customersTotal} 位老客户，输入关键字搜索（当前显示最近 ${customers.length} 位）`;
+    }
   }
-  if (customerSearch) customerSearch.addEventListener('input', filterCustomerOptions);
+  let custTimer = null;
+  if (customerSearch) customerSearch.addEventListener('input', () => {
+    clearTimeout(custTimer);
+    const q = customerSearch.value.trim();
+    custTimer = setTimeout(async () => {
+      try {
+        const r = await api('/api/customers?pageSize=50' + (q ? '&search=' + encodeURIComponent(q) : ''));
+        customers = r.items || r;
+        customersTotal = r.total != null ? r.total : customers.length;
+        customers.forEach((c) => seenCustomers.set(c.id, c));
+        renderCustomerOptions();
+      } catch (e) { /* 忽略搜索失败 */ }
+    }, 250);
+  });
   if (customerSelect) {
     customerSelect.addEventListener('change', updateCustomerMode);
-    filterCustomerOptions();
+    renderCustomerOptions();
     updateCustomerMode();
   }
 
@@ -740,6 +763,7 @@ async function renderCustomers() {
   const list = resp.items || resp;
   cPage.total = resp.total != null ? resp.total : list.length;
   state.customers = list;
+  state.customersTotal = cPage.total;
   $('#topActions').innerHTML = `<button class="btn primary" id="addCustomer">＋ 新增客户</button>`;
   $('#view').innerHTML = `
     <div class="panel">
@@ -988,6 +1012,7 @@ async function showCustomer(id) {
     $('#addForCustomer', root).addEventListener('click', () => {
       close();
       const fake = { customerId: c.id, customerName: c.name, phone: c.phone, source: c.source };
+      state.customers = state.customers || [];
       state.customers = state.customers.some((x) => x.id === c.id) ? state.customers : [...state.customers, c];
       openPrescriptionForm();
       setTimeout(() => {
@@ -2045,6 +2070,7 @@ function bindAccount() {
   if (!getToken()) { showLogin(); return; }
   try {
     const boot = await api('/api/bootstrap');
+    _bootCache = boot;
     state.settings = boot.settings;
     state.lanUrls = boot.lanUrls || [];
     $('#shopName').textContent = boot.settings.shopName || '明视眼镜';
