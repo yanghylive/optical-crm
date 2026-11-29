@@ -338,7 +338,7 @@ function lanUrls() {
 }
 
 /* 健康检查：不返回任何业务数据，供 Docker / 负载均衡探活 */
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.2', time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.3', time: new Date().toISOString() }));
 
 app.post('/api/login', (req, res) => {
   const { password } = req.body || {};
@@ -687,7 +687,8 @@ app.get('/api/families', (req, res) => {
 });
 app.post('/api/families', (req, res) => {
   const b = req.body || {};
-  const f = { id: uid('fam_'), name: b.name || '家庭', remark: b.remark || '', createdAt: new Date().toISOString() };
+  if (!b.name || !String(b.name).trim()) return res.status(400).json({ error: '家庭名称必填' });
+  const f = { id: uid('fam_'), name: String(b.name).trim(), remark: b.remark || '', createdAt: new Date().toISOString() };
   db.families.push(f); saveDB(); res.json(f);
 });
 app.get('/api/families/:id', (req, res) => {
@@ -715,7 +716,8 @@ app.post('/api/families/:id/members', (req, res) => {
 });
 app.delete('/api/families/:id/members/:customerId', (req, res) => {
   const c = customerById(req.params.customerId);
-  if (c && c.familyId === req.params.id) { c.familyId = ''; c.familyRole = ''; c.relationNote = ''; saveDB(); }
+  if (!c || c.familyId !== req.params.id) return res.status(404).json({ error: '该客户不在此家庭中' });
+  c.familyId = ''; c.familyRole = ''; c.relationNote = ''; saveDB();
   res.json({ ok: true });
 });
 app.delete('/api/families/:id', (req, res) => {
