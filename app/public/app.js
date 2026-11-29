@@ -30,7 +30,12 @@ const authUrl = (u) => u + (u.includes('?') ? '&' : '?') + 'token=' + encodeURIC
 async function api(url, opts = {}) {
   opts.headers = Object.assign({}, opts.headers, getToken() ? { Authorization: 'Bearer ' + getToken() } : {});
   const res = await fetch(url, opts);
-  if (res.status === 401) { clearToken(); showLogin(); throw new Error('未登录'); }
+  if (res.status === 401) {
+    clearToken();
+    showLogin('登录已失效（服务重启或超时），请重新登录');
+    const err = new Error(''); err.silent = true; // 静默：只弹登录框，不报错
+    throw err;
+  }
   const ct = res.headers.get('content-type') || '';
   const data = ct.includes('application/json') ? await res.json() : await res.text();
   if (!res.ok) throw new Error((data && data.error) || '请求失败');
@@ -88,6 +93,7 @@ function openChangePassword(force) {
 }
 
 function toast(msg, type = '') {
+  if (!msg) return; // 空消息（如 401 静默降级）不弹提示
   const el = $('#toast');
   el.textContent = msg;
   el.className = 'toast show ' + type;
@@ -154,6 +160,7 @@ async function route() {
   try {
     await r.render();
   } catch (e) {
+    if (e && e.silent) return; // 401 已弹登录框，不再报错
     console.error(e);
     $('#view').innerHTML = `<div class="empty"><div class="big">⚠</div>${esc(e.message)}</div>`;
   }
