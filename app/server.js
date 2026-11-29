@@ -338,7 +338,7 @@ function lanUrls() {
 }
 
 /* 健康检查：不返回任何业务数据，供 Docker / 负载均衡探活 */
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.1', time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.2', time: new Date().toISOString() }));
 
 app.post('/api/login', (req, res) => {
   const { password } = req.body || {};
@@ -1138,28 +1138,88 @@ app.get('/api/bootstrap', (req, res) => {
 
 app.get('/api/stats', (req, res) => res.json(stats()));
 
-app.get('/api/customers', (req, res) => {
-  const q = String(req.query.search || '').trim().toLowerCase();
-  const stageFilter = req.query.stage || '';
-  const rfmFilter = req.query.rfm || '';
+/* ISO 时间戳按北京时间折算成日期（建档日期筛选/导出用） */
+function cnDateOf(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso).slice(0, 10);
+  return new Date(d.getTime() + CN_OFFSET).toISOString().slice(0, 10);
+}
+/* 客户档案筛选（列表与导出共用）：文本包含 + 年龄区间 + 建档日期区间 + 最近配镜日期区间 */
+function filterCustomers(rows, q) {
+  const txt = (v) => String(v == null ? '' : v).trim().toLowerCase();
+  const g = (k) => String(q[k] == null ? '' : q[k]).trim();
+  let out = rows;
+  const textFields = { name: 'name', gender: 'gender', phone: 'phone', school: 'school', source: 'source', sourceDetail: 'sourceDetail', remark: 'remark' };
+  for (const [param, field] of Object.entries(textFields)) {
+    const v = g(param); if (v) out = out.filter((c) => txt(c[field]).includes(txt(v)));
+  }
+  const aMin = g('ageMin'), aMax = g('ageMax');
+  if (aMin !== '' || aMax !== '') out = out.filter((c) => {
+    const n = Number(c.age); if (!Number.isFinite(n)) return false;
+    if (aMin !== '' && n < Number(aMin)) return false;
+    if (aMax !== '' && n > Number(aMax)) return false;
+    return true;
+  });
+  const cFrom = g('createdFrom'), cTo = g('createdTo');
+  if (cFrom) out = out.filter((c) => cnDateOf(c.createdAt) >= cFrom);
+  if (cTo) out = out.filter((c) => cnDateOf(c.createdAt) <= cTo);
+  const lFrom = g('lastDateFrom'), lTo = g('lastDateTo');
+  if (lFrom) out = out.filter((c) => (c.lastDate || '') >= lFrom);
+  if (lTo) out = out.filter((c) => (c.lastDate || '') <= lTo);
+  const s = txt(q.search);
+  if (s) out = out.filter((c) => [c.name, c.phone, c.school, c.source, c.gender, c.sourceDetail, c.remark].join(' ').toLowerCase().includes(s));
+  return out;
+}
+/* 客户档案列表（列表与导出共用同一套筛选与统计口径） */
+function customerRows(query) {
+  const stageFilter = query.stage || '';
+  const rfmFilter = query.rfm || '';
   const byCust = groupPrescriptionsByCustomer();
   const today = todayISO(); const th = lifecycleThresholds();
-  let list = db.customers
-    .filter((c) => !q || [c.name, c.phone, c.school, c.source].join(' ').toLowerCase().includes(q))
-    .map((c) => {
-      const ps = byCust.get(c.id) || [];
-      let totalAmount = 0, lastDate = '';
-      for (const p of ps) { totalAmount += Number(p.amount || 0); if ((p.date || '') > lastDate) lastDate = p.date || ''; }
-      return { ...c, orderCount: ps.length, totalAmount, lastDate, _ps: ps };
-    });
+  let list = db.customers.map((c) => {
+    const ps = byCust.get(c.id) || [];
+    let totalAmount = 0, lastDate = '';
+    for (const p of ps) { totalAmount += Number(p.amount || 0); if ((p.date || '') > lastDate) lastDate = p.date || ''; }
+    return { ...c, orderCount: ps.length, totalAmount, lastDate, _ps: ps };
+  });
+  list = filterCustomers(list, query);
   if (stageFilter) list = list.map((c) => ({ ...c, lifecycleStage: computeStage(c._ps, today, th) })).filter((c) => c.lifecycleStage === stageFilter);
   if (rfmFilter) list = list.map((c) => ({ ...c, _rfmSeg: rfmSegment(rfmScores(c._ps, today)) })).filter((c) => c._rfmSeg === rfmFilter);
   list.sort((a, b) => (b.lastDate || '').localeCompare(a.lastDate || ''));
+  return list;
+}
+
+app.get('/api/customers', (req, res) => {
+  let list = customerRows(req.query);
+  const today = todayISO(); const th = lifecycleThresholds();
   const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 0, 0), 500);
   const withStage = ({ _ps, _rfmSeg, ...c }) => { const s = rfmScores(_ps, today); return { ...c, lifecycleStage: c.lifecycleStage || computeStage(_ps, today, th), rfm: { R: s.R, F: s.F, M: s.M, segment: _rfmSeg || rfmSegment(s) } }; };
   if (!pageSize) return res.json(list.map(withStage));
   const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
   res.json({ items: list.slice((page - 1) * pageSize, page * pageSize).map(withStage), total: list.length, page, pageSize });
+});
+
+app.get('/api/customers/export', async (req, res) => {
+  const list = customerRows(req.query);
+  const today = todayISO(); const th = lifecycleThresholds();
+  const nameMap = new Map(db.customers.map((c) => [c.id, c.name]));
+  const data = list.map((c) => ({
+    '姓名': c.name || '', '性别': c.gender || '', '年龄': c.age || '', '电话': c.phone || '',
+    '学校': c.school || '', '来源': c.source || '', '来源明细': c.sourceDetail || '', '备注': c.remark || '',
+    '建档日期': cnDateOf(c.createdAt), '消费次数': c.orderCount, '累计金额': c.totalAmount,
+    '最近配镜': c.lastDate || '', '生命周期': c.lifecycleStage || computeStage(c._ps, today, th),
+    'RFM分层': c._rfmSeg || rfmSegment(rfmScores(c._ps, today)),
+    '推荐人': c.referredBy ? (nameMap.get(c.referredBy) || '') : '',
+  }));
+  const cols = ['姓名', '性别', '年龄', '电话', '学校', '来源', '来源明细', '备注', '建档日期', '消费次数', '累计金额', '最近配镜', '生命周期', 'RFM分层', '推荐人'];
+  try {
+    const ws = await buildWorkbook(data, '客户档案', cols);
+    const buf = await ws.xlsx.writeBuffer();
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent('客户档案导出_' + todayISO() + '.xlsx')}`);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.send(Buffer.from(buf));
+  } catch (e) { console.error('客户导出失败', e); res.status(500).json({ error: '导出失败：' + e.message }); }
 });
 
 app.get('/api/customers/:id', (req, res) => {
@@ -1466,25 +1526,28 @@ async function readExcelRows(buffer) {
   return rows;
 }
 /** 生成 Excel 工作簿（首行表头 + 数据行） */
-async function buildWorkbook(rows, sheetName) {
+async function buildWorkbook(rows, sheetName, cols) {
+  const COLS = (cols && cols.length) ? cols : COLUMNS;
+  const DATE_COLS = new Set(['日期', '建档日期', '最近配镜']);
+  const AMOUNT_COLS = new Set(['金额', '累计金额']);
   const wb = new ExcelJS.Workbook();
   wb.creator = '配镜 CRM';
   const ws = wb.addWorksheet(sheetName || '配镜记录');
-  ws.columns = COLUMNS.map((c) => ({ header: c, width: Math.max(10, c.length * 2 + 4) }));
+  ws.columns = COLS.map((c) => ({ header: c, width: Math.max(10, c.length * 2 + 4) }));
   const head = ws.getRow(1);
   head.font = { bold: true, color: { argb: 'FFFFFFFF' } };
   head.alignment = { horizontal: 'center', vertical: 'middle' };
   head.height = 24;
   head.eachCell((cell) => { cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F4E78' } }; cell.border = { top: { style: 'thin' }, left: { style: 'thin' }, bottom: { style: 'thin' }, right: { style: 'thin' } }; });
-  const dateIdx = COLUMNS.indexOf('日期') + 1;
-  const amountIdx = COLUMNS.indexOf('金额') + 1;
-  ws.getColumn(dateIdx).numFmt = 'yyyy-mm-dd';
-  ws.getColumn(amountIdx).numFmt = '¥#,##0.00';
+  COLS.forEach((c, i) => {
+    if (DATE_COLS.has(c)) ws.getColumn(i + 1).numFmt = 'yyyy-mm-dd';
+    if (AMOUNT_COLS.has(c)) ws.getColumn(i + 1).numFmt = '¥#,##0.00';
+  });
   (rows || []).forEach((r) => {
-    const vals = COLUMNS.map((c) => {
+    const vals = COLS.map((c) => {
       let v = r[c];
-      if (c === '日期') { const d = toUTCDate(v); return d || (v || ''); }
-      if (c === '金额') return Number(v || 0);
+      if (DATE_COLS.has(c)) { const d = toUTCDate(v); return d || (v || ''); }
+      if (AMOUNT_COLS.has(c)) return Number(v || 0);
       if (v === null || v === undefined) return '';
       return v;
     });
@@ -1494,7 +1557,7 @@ async function buildWorkbook(rows, sheetName) {
   ws.views = [{ state: 'frozen', ySplit: 1 }];
   // Excel 自动筛选：表头全列启用，导出后可直接在 Excel 里按列筛选
   const colLetter = (n) => { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
-  ws.autoFilter = { from: 'A1', to: colLetter(COLUMNS.length) + '1' };
+  ws.autoFilter = { from: 'A1', to: colLetter(COLS.length) + '1' };
   return wb;
 }
 

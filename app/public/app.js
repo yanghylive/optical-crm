@@ -750,6 +750,17 @@ function openPrescriptionForm(p = null) {
 /* ---------------- 客户管理 ---------------- */
 const STAGE_COLOR = { '潜在': 'gray', '新客': 'green', '活跃': '', '沉睡': 'orange', '流失': 'orange', '忠诚': 'green' };
 const STAGES = ['潜在', '新客', '活跃', '沉睡', '流失', '忠诚'];
+/* 客户档案筛选（列表与导出共用同一套参数） */
+const custFilter = {
+  name: '', gender: '', phone: '', school: '', source: '', sourceDetail: '', remark: '',
+  ageMin: '', ageMax: '', createdFrom: '', createdTo: '', lastDateFrom: '', lastDateTo: '',
+};
+const CUST_TEXT_FILTERS = [
+  { key: 'name', label: '姓名' }, { key: 'gender', label: '性别' }, { key: 'phone', label: '电话' },
+  { key: 'school', label: '学校' }, { key: 'source', label: '来源' },
+  { key: 'sourceDetail', label: '来源明细' }, { key: 'remark', label: '备注' },
+];
+
 async function renderCustomers() {
   const q = state._customerSearch || '';
   const stage = state._customerStage || '';
@@ -758,13 +769,21 @@ async function renderCustomers() {
   if (q) params.set('search', q);
   if (stage) params.set('stage', stage);
   if (rfm) params.set('rfm', rfm);
+  Object.entries(custFilter).forEach(([k, v]) => { if (v) params.set(k, v); });
+  const exportUrl = '/api/customers/export' + (params.toString() ? '?' + params.toString() : '');
   params.set('page', cPage.page); params.set('pageSize', cPage.pageSize);
   const resp = await api('/api/customers?' + params);
   const list = resp.items || resp;
   cPage.total = resp.total != null ? resp.total : list.length;
   state.customers = list;
   state.customersTotal = cPage.total;
-  $('#topActions').innerHTML = `<button class="btn primary" id="addCustomer">＋ 新增客户</button>`;
+  $('#topActions').innerHTML = `<a class="btn" id="cExportLink" href="${authUrl(exportUrl)}">导出客户档案</a><button class="btn primary" id="addCustomer">＋ 新增客户</button>`;
+  const custPanel = state._custAdvOpen ? `<div class="toolbar" style="border-top:1px dashed var(--border);padding-top:12px;margin-top:4px">
+    ${CUST_TEXT_FILTERS.map((f) => `<div class="field"><label>${f.label}</label><input class="input" id="cadv_${f.key}" value="${esc(custFilter[f.key])}" placeholder="包含"></div>`).join('')}
+    <div class="field"><label>年龄</label><div style="display:flex;gap:4px"><input class="input" id="cadv_ageMin" type="number" step="any" value="${esc(custFilter.ageMin)}" placeholder="最小"><input class="input" id="cadv_ageMax" type="number" step="any" value="${esc(custFilter.ageMax)}" placeholder="最大"></div></div>
+    <div class="field"><label>建档日期</label><div style="display:flex;gap:4px"><input class="input" id="cadv_createdFrom" type="date" value="${esc(custFilter.createdFrom)}"><input class="input" id="cadv_createdTo" type="date" value="${esc(custFilter.createdTo)}"></div></div>
+    <div class="field"><label>最近配镜</label><div style="display:flex;gap:4px"><input class="input" id="cadv_lastDateFrom" type="date" value="${esc(custFilter.lastDateFrom)}"><input class="input" id="cadv_lastDateTo" type="date" value="${esc(custFilter.lastDateTo)}"></div></div>
+  </div>` : '';
   $('#view').innerHTML = `
     <div class="panel">
       <div class="toolbar">
@@ -772,9 +791,11 @@ async function renderCustomers() {
         <div class="field"><label>生命周期</label><select class="select" id="cStage"><option value="">全部</option>${STAGES.map((x) => `<option ${stage === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
         <div class="field"><label>RFM 分层</label><select class="select" id="cRfm"><option value="">全部</option>${['重要价值', '重要发展', '重要保持', '重要挽留', '一般价值', '一般', '流失预警', '潜在'].map((x) => `<option ${rfm === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
         <div class="spacer"></div>
+        <button class="btn ghost" id="cAdvToggle">${state._custAdvOpen ? '收起筛选 ▲' : '高级筛选 ▼'}</button>
         <button class="btn danger" id="batchDelC" disabled>批量删除</button>
         <span class="tag gray">共 ${cPage.total} 位客户</span>
       </div>
+      ${custPanel}
       <div class="table-wrap">
         <table>
           <thead><tr><th style="width:30px"><input type="checkbox" id="cCheckAll" title="全选当前列表"></th><th>姓名</th><th>阶段</th><th>RFM</th><th>性别</th><th>年龄</th><th>电话</th><th>学校</th><th>来源</th><th class="num">消费次数</th><th class="num">累计金额</th><th>最近配镜</th><th>操作</th></tr></thead>
@@ -811,6 +832,18 @@ async function renderCustomers() {
   });
   $('#cStage').addEventListener('change', (e) => { state._customerStage = e.target.value; cPage.page = 1; renderCustomers(); });
   $('#cRfm').addEventListener('change', (e) => { state._customerRfm = e.target.value; cPage.page = 1; renderCustomers(); });
+  $('#cAdvToggle').addEventListener('click', () => { state._custAdvOpen = !state._custAdvOpen; renderCustomers(); });
+  let tc;
+  const readCustFilters = () => {
+    CUST_TEXT_FILTERS.forEach((f) => { const el = $('#cadv_' + f.key); if (el) custFilter[f.key] = el.value.trim(); });
+    [['ageMin', 'cadv_ageMin'], ['ageMax', 'cadv_ageMax'], ['createdFrom', 'cadv_createdFrom'], ['createdTo', 'cadv_createdTo'], ['lastDateFrom', 'cadv_lastDateFrom'], ['lastDateTo', 'cadv_lastDateTo']]
+      .forEach(([k, id]) => { const el = $('#' + id); if (el) custFilter[k] = el.value; });
+    cPage.page = 1; renderCustomers();
+  };
+  if (state._custAdvOpen) {
+    CUST_TEXT_FILTERS.forEach((f) => { const el = $('#cadv_' + f.key); if (el) el.addEventListener('input', () => { clearTimeout(tc); tc = setTimeout(readCustFilters, 250); }); });
+    ['cadv_ageMin', 'cadv_ageMax', 'cadv_createdFrom', 'cadv_createdTo', 'cadv_lastDateFrom', 'cadv_lastDateTo'].forEach((id) => { const el = $('#' + id); if (el) el.addEventListener('change', readCustFilters); });
+  }
   bindPager('c', cPage, renderCustomers);
   $('#addCustomer').addEventListener('click', () => openCustomerForm());
   $$('[data-customer]').forEach((el) => el.addEventListener('click', () => showCustomer(el.dataset.customer)));
