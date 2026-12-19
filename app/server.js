@@ -1263,7 +1263,9 @@ function findDuplicateGroups() {
     for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
       const a = list[i], b = list[j];
       const ag = (a.gender || '').trim(), bg = (b.gender || '').trim();
-      const aa = Number(a.age), ba = Number(b.age);
+      // 年龄缺失时不能按 0 岁参与比较（否则两个都没填年龄也会被判成「年龄相近」）
+      const parseAge = (v) => { const s = String(v == null ? '' : v).trim(); if (!s) return NaN; const n = Number(s); return Number.isFinite(n) ? n : NaN; };
+      const aa = parseAge(a.age), ba = parseAge(b.age);
       const sa = (a.school || '').trim(), sb = (b.school || '').trim();
       let s = 0; const rs = [];
       if (ag && bg && ag === bg) { s += 25; rs.push('同姓名同性别'); }
