@@ -43,6 +43,16 @@ async function api(url, opts = {}) {
 }
 
 /* ---------------- 登录 / 改密码 ---------------- */
+/* 拉取门店设置 + 首屏数据（初始化与重新登录后都要调用，避免登录后来源/分类等下拉为空） */
+async function loadBoot() {
+  const boot = await api('/api/bootstrap');
+  _bootCache = boot;
+  state.settings = boot.settings;
+  state.lanUrls = boot.lanUrls || [];
+  $('#shopName').textContent = boot.settings.shopName || '明视眼镜';
+  document.title = `${boot.settings.shopName || '明视眼镜'} · 配镜客户管理`;
+  return boot;
+}
 function showLogin(msg) {
   const root = $('#modalRoot');
   root.innerHTML = `
@@ -64,6 +74,7 @@ function showLogin(msg) {
       if (!r.ok) { $('#loginMsg', root).textContent = j.error || '登录失败'; $('#loginMsg', root).style.color = 'var(--danger)'; return; }
       setToken(j.token); root.innerHTML = '';
       if (j.mustChange) { toast('请先修改默认密码'); openChangePassword(true); }
+      try { await loadBoot(); } catch (e) { if (!e || !e.silent) toast((e && e.message) || '加载门店设置失败', 'error'); return; }
       route();
     } catch (e) { $('#loginMsg', root).textContent = '网络错误'; }
   };
@@ -2216,12 +2227,7 @@ function bindAccount() {
   window.addEventListener('hashchange', route);
   if (!getToken()) { showLogin(); return; }
   try {
-    const boot = await api('/api/bootstrap');
-    _bootCache = boot;
-    state.settings = boot.settings;
-    state.lanUrls = boot.lanUrls || [];
-    $('#shopName').textContent = boot.settings.shopName || '明视眼镜';
-    document.title = `${boot.settings.shopName || '明视眼镜'} · 配镜客户管理`;
+    await loadBoot();
     route();
   } catch (e) { /* 401 已由 api() 弹出登录 */ }
 })();
