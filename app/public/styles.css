@@ -258,6 +258,9 @@ textarea.input { resize: vertical; min-height: 64px; }
 .form-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
 .form-grid .span-2 { grid-column: span 2; }
 .form-grid .span-4 { grid-column: span 4; }
+.form-grid + .form-grid { margin-top: 12px; }
+.form-grid.cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.form-grid.cols-product { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, .85fr) minmax(0, 1.35fr) minmax(0, 1.15fr); }
 .form-grid .field label { font-size: 11px; color: var(--muted); }
 .form-grid .input, .form-grid .select { width: 100%; }
 .hint { font-size: 11px; color: var(--faint); margin-top: 4px; }
@@ -323,7 +326,20 @@ textarea.input { resize: vertical; min-height: 64px; }
   .view { padding: 16px; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .form-grid { grid-template-columns: 1fr 1fr; }
+  .form-grid.cols-5, .form-grid.cols-product { grid-template-columns: 1fr 1fr; }
   .form-grid .span-4 { grid-column: span 2; }
   .toolbar { gap: 8px; }
   .input.search { min-width: 0; width: 100%; }
 }
+
+/* ---- 建议补充项（醒目必填）：数据完整率低的字段 ---- */
+.req-star { color: #d97706; font-weight: 700; margin-left: 3px; font-size: 12px; }
+.input.req { border-color: #f0c36d; background: #fffdf6; }
+.input.req:focus { border-color: #d97706; box-shadow: 0 0 0 3px rgba(217,119,6,.12); }
+.field.label-req label { color: #b45309; font-weight: 600; }
+.tip-filled { font-size: 11px; color: #15803d; margin-top: 4px; }
+.dupe-group { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-bottom: 12px; background: #fffdf6; }
+.dupe-reasons { font-size: 12px; color: #b45309; margin-bottom: 8px; }
+.dupe-row { display: flex; gap: 10px; align-items: flex-start; padding: 8px; border-top: 1px dashed var(--line); }
+.dupe-row:first-of-type { border-top: none; }
+.dupe-row .radio { margin-top: 3px; }

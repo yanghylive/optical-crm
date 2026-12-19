@@ -316,6 +316,7 @@ if (!Array.isArray(db.followUps)) db.followUps = [];
 if (!Array.isArray(db.refractiveRecords)) db.refractiveRecords = [];
 if (!Array.isArray(db.families)) db.families = [];
 if (!Array.isArray(db.referralRewards)) db.referralRewards = [];
+if (!Array.isArray(db.mergeLogs)) db.mergeLogs = [];
 if (!db.settings.auth) { db.settings.auth = { passwordHash: sha256('admin123'), mustChange: true }; saveDB(); }
 
 const sessions = new Map();
@@ -338,7 +339,7 @@ function lanUrls() {
 }
 
 /* 健康检查：不返回任何业务数据，供 Docker / 负载均衡探活 */
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.3', time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.4', time: new Date().toISOString() }));
 
 app.post('/api/login', (req, res) => {
   const { password } = req.body || {};
@@ -1222,6 +1223,161 @@ app.get('/api/customers/export', async (req, res) => {
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(Buffer.from(buf));
   } catch (e) { console.error('客户导出失败', e); res.status(500).json({ error: '导出失败：' + e.message }); }
+});
+
+/* ---------------- 重复客户检测与合并 ---------------- */
+/* 客户档案统计（配镜单数 / 消费合计 / 最近配镜） */
+function custStats(id, byCust) {
+  const ps = (byCust || groupPrescriptionsByCustomer()).get(id) || [];
+  let total = 0, last = '';
+  for (const p of ps) { total += Number(p.amount || 0); if ((p.date || '') > last) last = p.date || ''; }
+  return { orderCount: ps.length, totalAmount: total, lastDate: last };
+}
+/* 找出疑似重复客户：同电话 / 同姓名+同性别 / 同姓名+同学校 */
+function findDuplicateGroups() {
+  const byPhone = new Map(), byName = new Map();
+  for (const c of db.customers) {
+    const p = (c.phone || '').trim();
+    if (p) { if (!byPhone.has(p)) byPhone.set(p, []); byPhone.get(p).push(c); }
+    const n = (c.name || '').trim();
+    if (n) { if (!byName.has(n)) byName.set(n, []); byName.get(n).push(c); }
+  }
+  const pairs = new Map();
+  const addPair = (a, b, score, reason) => {
+    const key = [a.id, b.id].sort().join('|');
+    const cur = pairs.get(key) || { ids: [a.id, b.id], score: 0, reasons: [] };
+    cur.score += score;
+    if (!cur.reasons.includes(reason)) cur.reasons.push(reason);
+    pairs.set(key, cur);
+  };
+  for (const list of byPhone.values()) {
+    if (list.length < 2) continue;
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const a = list[i], b = list[j];
+      addPair(a, b, 100, '同一手机号');
+      if ((a.name || '') !== (b.name || '')) addPair(a, b, 10, '姓名不同（多为同音/形近字录入）');
+    }
+  }
+  for (const list of byName.values()) {
+    if (list.length < 2) continue;
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const a = list[i], b = list[j];
+      const ag = (a.gender || '').trim(), bg = (b.gender || '').trim();
+      const aa = Number(a.age), ba = Number(b.age);
+      const sa = (a.school || '').trim(), sb = (b.school || '').trim();
+      let s = 0; const rs = [];
+      if (ag && bg && ag === bg) { s += 25; rs.push('同姓名同性别'); }
+      if (Number.isFinite(aa) && Number.isFinite(ba) && Math.abs(aa - ba) <= 3) { s += 25; rs.push('年龄相近（' + (a.age || '?') + '/' + (b.age || '?') + '）'); }
+      if (sa && sa === sb) { s += 30; rs.push('同学校'); }
+      if (s >= 50) addPair(a, b, s, rs.join('、'));
+    }
+  }
+  // 并查集：把相关的对连成一组
+  const parent = new Map();
+  const find = (x) => { while (parent.get(x) !== x) { parent.set(x, parent.get(parent.get(x))); x = parent.get(x); } return x; };
+  const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) parent.set(ra, rb); };
+  db.customers.forEach((c) => parent.set(c.id, c.id));
+  for (const p of pairs.values()) union(p.ids[0], p.ids[1]);
+  const groups = new Map();
+  for (const p of pairs.values()) {
+    const root = find(p.ids[0]);
+    if (!groups.has(root)) groups.set(root, { members: new Set(), reasons: new Set(), score: 0 });
+    const g = groups.get(root);
+    p.ids.forEach((id) => g.members.add(id));
+    p.reasons.forEach((r) => g.reasons.add(r));
+    g.score = Math.max(g.score, p.score);
+  }
+  const byCust = groupPrescriptionsByCustomer();
+  const out = [];
+  let gi = 0;
+  for (const g of groups.values()) {
+    const list = [...g.members].map((id) => customerById(id)).filter(Boolean);
+    if (list.length < 2) continue;
+    const items = list.map((c) => ({ id: c.id, name: c.name, gender: c.gender || '', age: c.age || '', phone: c.phone || '', school: c.school || '', source: c.source || '', sourceDetail: c.sourceDetail || '', remark: c.remark || '', createdAt: c.createdAt || '', ...custStats(c.id, byCust) }));
+    // 建议保留：信息最全（有效字段最多），其次消费最多
+    const scoreItem = (it) => ['name', 'gender', 'age', 'phone', 'school', 'source', 'sourceDetail', 'remark'].filter((k) => it[k]).length * 10 + it.orderCount;
+    const sorted = [...items].sort((a, b) => scoreItem(b) - scoreItem(a));
+    out.push({ groupId: 'g' + (++gi), score: g.score, reasons: [...g.reasons], keepSuggestion: sorted[0].id, items: sorted });
+  }
+  out.sort((a, b) => b.score - a.score || b.items.length - a.items.length);
+  return out;
+}
+
+app.get('/api/customers/duplicates', (req, res) => {
+  const groups = findDuplicateGroups();
+  res.json({ groups, total: groups.reduce((s, g) => s + g.items.length, 0) });
+});
+
+app.post('/api/customers/merge', (req, res) => {
+  const b = req.body || {};
+  const keep = customerById(b.keepId);
+  if (!keep) return res.status(404).json({ error: '保留的客户不存在' });
+  const mergeIds = Array.isArray(b.mergeIds) ? [...new Set(b.mergeIds.filter((id) => id && id !== keep.id))] : [];
+  if (!mergeIds.length) return res.status(400).json({ error: '请选择要合并的客户' });
+  const targets = mergeIds.map((id) => customerById(id)).filter(Boolean);
+  if (!targets.length) return res.status(404).json({ error: '待合并的客户不存在' });
+
+  const moved = { prescriptions: 0, members: 0, followUps: 0, refractive: 0, rewards: 0, referrers: 0, cards: 0, txns: 0, grants: 0, customers: 0 };
+  let keepMember = (db.members || []).find((m) => m.customerId === keep.id);
+
+  for (const t of targets) {
+    // 配镜单 → 保留客户；会员关联改指保留客户
+    const tMember = (db.members || []).find((m) => m.customerId === t.id);
+    const finalMemberId = keepMember ? keepMember.id : (tMember ? tMember.id : '');
+    for (const p of db.prescriptions) {
+      if (p.customerId === t.id) { p.customerId = keep.id; moved.prescriptions++; }
+      if (tMember && p.memberId === tMember.id && finalMemberId) { p.memberId = finalMemberId; }
+    }
+    // 会员合并
+    if (tMember) {
+      if (keepMember) {
+        keepMember.balance = round2((keepMember.balance || 0) + (tMember.balance || 0));
+        keepMember.giftBalance = round2((keepMember.giftBalance || 0) + (tMember.giftBalance || 0));
+        keepMember.totalRecharge = round2((keepMember.totalRecharge || 0) + (tMember.totalRecharge || 0));
+        keepMember.totalSpend = round2((keepMember.totalSpend || 0) + (tMember.totalSpend || 0));
+        keepMember.points = (keepMember.points || 0) + (tMember.points || 0);
+        keepMember.orderCount = (keepMember.orderCount || 0) + (tMember.orderCount || 0);
+        for (const c of (db.memberCards || [])) if (c.memberId === tMember.id) { c.memberId = keepMember.id; moved.cards++; }
+        for (const x of (db.memberTxns || [])) if (x.memberId === tMember.id) { x.memberId = keepMember.id; x.mergedFrom = t.name; moved.txns++; }
+        for (const g of (db.couponGrants || [])) if (g.memberId === tMember.id) { g.memberId = keepMember.id; moved.grants++; }
+        db.members = db.members.filter((m) => m.id !== tMember.id);
+      } else {
+        // 保留客户原本没有会员：被并方会员转为保留客户的会员，资料对齐保留客户
+        tMember.customerId = keep.id; keepMember = tMember; moved.members++;
+        if (keep.name) tMember.name = keep.name;
+        if (keep.phone && !tMember.phone) tMember.phone = keep.phone;
+        if (keep.gender && !tMember.gender) tMember.gender = keep.gender;
+        if (keep.age && !tMember.age) tMember.age = keep.age;
+      }
+    }
+    // 同一客户名下若还有其它会员记录，一并改绑保留客户
+    for (const m of (db.members || [])) if (m.customerId === t.id) { m.customerId = keep.id; keepMember = keepMember || m; moved.members++; }
+    // 回访 / 屈光
+    for (const f of (db.followUps || [])) if (f.customerId === t.id) { f.customerId = keep.id; moved.followUps++; }
+    for (const r of (db.refractiveRecords || [])) if (r.customerId === t.id) { r.customerId = keep.id; moved.refractive++; }
+    // 转介关系与权益
+    for (const w of (db.referralRewards || [])) {
+      if (w.referrerId === t.id) { w.referrerId = keep.id; moved.rewards++; }
+      if (w.referredCustomerId === t.id) { w.referredCustomerId = keep.id; moved.rewards++; }
+    }
+    // 别人的推荐人指向被合并客户（若保留客户的推荐人恰是对方，避免变成自己推荐自己）
+    for (const c of db.customers) if (c.referredBy === t.id) { c.referredBy = c.id === keep.id ? '' : keep.id; moved.referrers++; }
+    if (keep.referredBy === keep.id) keep.referredBy = '';
+    if (!keep.referredBy && t.referredBy && t.referredBy !== t.id && t.referredBy !== keep.id) keep.referredBy = t.referredBy;
+    // 家庭关系：保留客户若不在家庭中，继承被合并客户的家庭位
+    if (t.familyId && !keep.familyId) { keep.familyId = t.familyId; keep.familyRole = t.familyRole || ''; keep.relationNote = t.relationNote || ''; }
+    // 补全保留客户缺失的字段
+    for (const k of ['gender', 'age', 'phone', 'school', 'source', 'sourceDetail', 'remark']) {
+      if (!keep[k] && t[k]) keep[k] = t[k];
+    }
+    db.customers = db.customers.filter((c) => c.id !== t.id);
+    moved.customers++;
+  }
+  if (keepMember) applyLevel(keepMember);
+  if (!Array.isArray(db.mergeLogs)) db.mergeLogs = [];
+  db.mergeLogs.push({ id: uid('mg_'), at: new Date().toISOString(), keepId: keep.id, keepName: keep.name, merged: targets.map((t) => ({ id: t.id, name: t.name, phone: t.phone })), moved });
+  saveDB();
+  res.json({ ok: true, keep: { id: keep.id, name: keep.name }, merged: targets.map((t) => ({ id: t.id, name: t.name })), moved });
 });
 
 app.get('/api/customers/:id', (req, res) => {

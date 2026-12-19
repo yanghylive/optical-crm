@@ -565,43 +565,48 @@ function openPrescriptionForm(p = null) {
       <div class="section-title">配镜信息</div>
       <div class="form-grid">
         <div class="field"><label>日期 *</label><input class="input" id="fDate" type="date" value="${esc(p?.date || today())}"></div>
+        <div class="field"><label>分类方式</label><select class="select" id="fCat"><option value="">请选择</option>${categories.map((x) => `<option ${p?.category === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div>
         <div class="field"><label>金额（元）</label><input class="input" id="fAmount" type="number" min="0" step="0.01" value="${esc(p?.amount ?? '')}" placeholder="0.00"></div>
+        <div class="field"><label>支付方式</label><select class="select" id="pPayMethod">
+          ${['现金', '微信', '支付宝', '储值'].map((x) => `<option ${p?.payMethod === x ? 'selected' : ''}>${x}</option>`).join('')}
+        </select></div>
         <div class="field"><label>会员</label><select class="select" id="pMember">
           <option value="">非会员 / 不关联</option>
           ${(state.members || []).map((m) => `<option value="${esc(m.id)}" ${p?.memberId === m.id ? 'selected' : ''}>${esc(m.name)} · ${esc(m.levelName)} · 余额 ¥${Number(m.balance).toLocaleString()}</option>`).join('')}
         </select></div>
-        <div class="field"><label>支付方式</label><select class="select" id="pPayMethod">
-          ${['现金', '微信', '支付宝', '储值'].map((x) => `<option ${p?.payMethod === x ? 'selected' : ''}>${x}</option>`).join('')}
-        </select></div>
         <div class="field"><label>使用储值金额</label><input class="input" id="pUseBalance" type="number" min="0" step="0.01" placeholder="0.00"></div>
         <div class="field"><label>使用卡项</label><select class="select" id="pUseCard"><option value="">不使用卡项</option></select></div>
         <div class="field"><label>使用优惠券</label><select class="select" id="pCoupon"><option value="">不使用优惠券</option></select></div>
-        <div class="field"><label>分类方式</label><select class="select" id="fCat"><option value="">请选择</option>${categories.map((x) => `<option ${p?.category === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div>
-        <div class="field"><label>产品类型（驱动临床随访）</label><select class="select" id="fProductType"><option value="">自动推断</option>${['OK镜', '离焦防控镜', '普通框架', '隐形眼镜', '视训', '换框换片', '其他'].map((x) => `<option ${p?.productType === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
-        <div class="field"><label>隐形抛弃周期</label><select class="select" id="fDiscard"><option value="">不适用</option>${['月抛', '季抛', '半年抛', '年抛'].map((x) => `<option ${p?.discardCycle === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
-        <div class="field"><label>公司</label><input class="input" id="fCompany" value="${esc(p?.company || '')}" placeholder="供货公司 / 品牌方"></div>
-        <div class="field"><label>框 / 产品</label><input class="input" id="fFrame" value="${esc(p?.frame || '')}" placeholder="镜架品牌或产品"></div>
-        <div class="field"><label>型号</label><input class="input" id="fModel" value="${esc(p?.model || '')}" placeholder="具体型号"></div>
-        <div class="field"><label>片</label><input class="input" id="fLens" value="${esc(p?.lens || '')}" placeholder="折射率 / 膜层 / 类型"></div>
         <div class="field"><label>医生 / 验光师</label><input class="input" id="fDoctor" list="doctorList" value="${esc(p?.doctor || '')}" placeholder="姓名"><datalist id="doctorList">${doctorOptions.map((x) => `<option value="${esc(x)}">`).join('')}</datalist></div>
         <div class="field"><label>销售</label><input class="input" id="pSales" list="salesList" value="${esc(p?.sales || '')}" placeholder="姓名"><datalist id="salesList">${salesOptions.map((x) => `<option value="${esc(x)}">`).join('')}</datalist></div>
         <div class="field"><label>制作</label><input class="input" id="fMaker" list="makerList" value="${esc(p?.maker || '')}" placeholder="姓名"><datalist id="makerList">${makerOptions.map((x) => `<option value="${esc(x)}">`).join('')}</datalist></div>
-        <div class="field span-2"><label>备注</label><input class="input" id="fRemark" value="${esc(p?.remark || '')}" placeholder="售后 / 特殊要求 / 复购"></div>
+        <div class="field"><label>公司</label><input class="input" id="fCompany" value="${esc(p?.company || '')}" placeholder="供货公司 / 品牌方"></div>
+      </div>
+      <div class="form-grid cols-product">
+        <div class="field"><label>框 / 产品</label><input class="input" id="fFrame" value="${esc(p?.frame || '')}" placeholder="镜架品牌或产品"></div>
+        <div class="field"><label>型号</label><input class="input" id="fModel" value="${esc(p?.model || '')}" placeholder="具体型号"></div>
+        <div class="field"><label>片</label><input class="input" id="fLens" value="${esc(p?.lens || '')}" placeholder="折射率 / 膜层 / 类型"></div>
+        <div class="field"><label>产品类型（驱动临床随访）</label><select class="select" id="fProductType"><option value="">自动推断</option>${['OK镜', '离焦防控镜', '普通框架', '隐形眼镜', '视训', '换框换片', '其他'].map((x) => `<option ${p?.productType === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
+        <div class="field"><label>隐形抛弃周期</label><select class="select" id="fDiscard"><option value="">不适用</option>${['月抛', '季抛', '半年抛', '年抛'].map((x) => `<option ${p?.discardCycle === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
       </div>
     </div>
 
     <div class="form-section">
       <div class="section-title">验光数据</div>
       <div class="form-grid">
-        <div class="field"><label>度数 R（右眼）</label><input class="input" id="fSphR" value="${esc(p?.sphR || '')}" placeholder="-3.50/-0.75×180"></div>
-        <div class="field"><label>度数 L（左眼）</label><input class="input" id="fSphL" value="${esc(p?.sphL || '')}" placeholder="-3.25/-0.50×175"></div>
-        <div class="field"><label>瞳距 PD（mm）</label><input class="input" id="fPd" type="number" step="0.1" value="${esc(p?.pd || '')}" placeholder="62.5"></div>
+        <div class="field"><label>度数 R（右眼）<span class="req-star">*</span></label><input class="input req" id="fSphR" value="${esc(p?.sphR || '')}" placeholder="-3.50/-0.75×180"></div>
+        <div class="field"><label>度数 L（左眼）<span class="req-star">*</span></label><input class="input req" id="fSphL" value="${esc(p?.sphL || '')}" placeholder="-3.25/-0.50×175"></div>
+        <div class="field span-2"><label>备注<span class="req-star">*</span></label><input class="input req" id="fRemark" value="${esc(p?.remark || '')}" placeholder="售后 / 特殊要求 / 复购"></div>
+      </div>
+      <div class="form-grid cols-5">
+        <div class="field"><label>瞳距 PD（mm）<span class="req-star">*</span></label><input class="input req" id="fPd" type="number" step="0.1" value="${esc(p?.pd || '')}" placeholder="62.5"></div>
         <div class="field"><label>RPD（mm）</label><input class="input" id="fRpd" type="number" step="0.1" value="${esc(p?.rpd || '')}" placeholder="31.5"></div>
         <div class="field"><label>LPD（mm）</label><input class="input" id="fLpd" type="number" step="0.1" value="${esc(p?.lpd || '')}" placeholder="31.0"></div>
-        <div class="field"><label>瞳高 R（mm）</label><input class="input" id="fPhR" type="number" step="0.1" value="${esc(p?.phR || '')}" placeholder="右眼瞳高，如 20.5"></div>
-        <div class="field"><label>瞳高 L（mm）</label><input class="input" id="fPhL" type="number" step="0.1" value="${esc(p?.phL || '')}" placeholder="左眼瞳高，如 20.0"></div>
+        <div class="field"><label>瞳高 R（mm）<span class="req-star">*</span></label><input class="input req" id="fPhR" type="number" step="0.1" value="${esc(p?.phR || '')}" placeholder="右眼瞳高，如 20.5"></div>
+        <div class="field"><label>瞳高 L（mm）<span class="req-star">*</span></label><input class="input req" id="fPhL" type="number" step="0.1" value="${esc(p?.phL || '')}" placeholder="左眼瞳高，如 20.0"></div>
       </div>
       <div class="hint">度数建议统一写成「球镜/柱镜×轴位」，例如 -3.50/-0.75×180；只有球镜时写 -2.00。</div>
+      <div class="hint">带 <span class="req-star">*</span> 的是建议补充项（历史数据里这些字段最常空着），填了以后筛选/导出才能用上；空着也能保存。</div>
     </div>`;
 
   const { root, close } = openModal({
@@ -693,10 +698,43 @@ function openPrescriptionForm(p = null) {
     }, 250);
   });
   if (customerSelect) {
-    customerSelect.addEventListener('change', updateCustomerMode);
+    customerSelect.addEventListener('change', () => { updateCustomerMode(); fillFromLastOrder(); });
     renderCustomerOptions();
     updateCustomerMode();
   }
+
+  /* 选老客户后自动带出「上一单」的验光/产品数据（只填空白项，可自行修改）——提升数据完整率又少打字 */
+  const LAST_FIELDS = [['sphR', 'fSphR'], ['sphL', 'fSphL'], ['pd', 'fPd'], ['rpd', 'fRpd'], ['lpd', 'fLpd'], ['phR', 'fPhR'], ['phL', 'fPhL'], ['frame', 'fFrame'], ['model', 'fModel'], ['lens', 'fLens'], ['company', 'fCompany'], ['category', 'fCat']];
+  let lastOrderFilled = false;
+  async function fillFromLastOrder() {
+    lastOrderFilled = false;
+    if (isEdit || !customerSelect || customerSelect.value === '__new__') return;
+    const cid = customerSelect.value;
+    try {
+      const detail = await api('/api/customers/' + cid);
+      const ps = (detail.prescriptions || []).slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+      const last = ps[0];
+      if (!last) return;
+      const filled = [];
+      LAST_FIELDS.forEach(([key, id]) => {
+        const el = $('#' + id, root);
+        if (!el) return;
+        const v = last[key];
+        if (v === '' || v == null) return;
+        if (String(el.value || '').trim() !== '') return;
+        el.value = v; filled.push(el.closest('.field').querySelector('label').textContent.replace('*', '').trim());
+      });
+      if (filled.length) {
+        lastOrderFilled = true;
+        const tip = document.createElement('div');
+        tip.className = 'tip-filled';
+        tip.textContent = '已带出上次配镜（' + last.date + '）的：' + filled.join('、') + '，可修改';
+        const sec = root.querySelectorAll('.form-section')[1];
+        (sec || root).appendChild(tip);
+      }
+    } catch (e) { /* 忽略 */ }
+  }
+  if (customerSelect && customerSelect.value !== '__new__' && !isEdit) fillFromLastOrder();
 
   $('[data-cancel]', root).addEventListener('click', close);
   $('#saveP', root).addEventListener('click', async () => {
@@ -744,6 +782,18 @@ function openPrescriptionForm(p = null) {
         payload.customerId = customerSelect.value;
       }
     }
+    // 建议补充项未填 → 提醒一次（不阻断保存，避免拖慢录入）
+    const missing = [];
+    if (!payload.sphR) missing.push('度数R');
+    if (!payload.sphL) missing.push('度数L');
+    if (!payload.pd) missing.push('瞳距');
+    if (!payload.phR && !payload.phL) missing.push('瞳高');
+    if (!payload.remark) missing.push('备注');
+    if (customerSelect && customerSelect.value === '__new__') {
+      if (!$('#nSchool', root).value.trim()) missing.push('学校');
+      if (!$('#nSourceDetail', root).value.trim()) missing.push('来源明细');
+    }
+    if (missing.length && !confirm('还有 ' + missing.length + ' 项没填：' + missing.join('、') + '。\n这些字段填上以后筛选、导出才能用上。\n仍然保存吗？')) return;
     try {
       if (isEdit) await api('/api/prescriptions/' + p.id, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       else await api('/api/prescriptions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -798,6 +848,7 @@ async function renderCustomers() {
         <div class="field"><label>生命周期</label><select class="select" id="cStage"><option value="">全部</option>${STAGES.map((x) => `<option ${stage === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
         <div class="field"><label>RFM 分层</label><select class="select" id="cRfm"><option value="">全部</option>${['重要价值', '重要发展', '重要保持', '重要挽留', '一般价值', '一般', '流失预警', '潜在'].map((x) => `<option ${rfm === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div>
         <div class="spacer"></div>
+        <button class="btn ghost" id="dupeBtn">重复客户合并</button>
         <button class="btn ghost" id="cAdvToggle">${state._custAdvOpen ? '收起筛选 ▲' : '高级筛选 ▼'}</button>
         <button class="btn danger" id="batchDelC" disabled>批量删除</button>
         <span class="tag gray">共 ${cPage.total} 位客户</span>
@@ -840,6 +891,7 @@ async function renderCustomers() {
   $('#cStage').addEventListener('change', (e) => { state._customerStage = e.target.value; cPage.page = 1; renderCustomers(); });
   $('#cRfm').addEventListener('change', (e) => { state._customerRfm = e.target.value; cPage.page = 1; renderCustomers(); });
   $('#cAdvToggle').addEventListener('click', () => { state._custAdvOpen = !state._custAdvOpen; renderCustomers(); });
+  $('#dupeBtn').addEventListener('click', () => openDuplicateMerge());
   let tc;
   const readCustFilters = () => {
     CUST_TEXT_FILTERS.forEach((f) => { const el = $('#cadv_' + f.key); if (el) custFilter[f.key] = el.value.trim(); });
@@ -896,6 +948,55 @@ async function renderCustomers() {
   });
 }
 
+/* ---------------- 重复客户合并 ---------------- */
+async function openDuplicateMerge() {
+  let data;
+  try { data = await api('/api/customers/duplicates'); } catch (e) { toast(e.message, 'error'); return; }
+  const groups = data.groups || [];
+  const body = groups.length ? `
+    <div class="hint" style="margin-bottom:10px">共找出 <b>${groups.length}</b> 组疑似重复（同电话 / 同姓名+同性别+年龄相近 / 同姓名+同学校），涉及 <b>${data.total}</b> 位客户。每组选一位「保留」，其余档案的配镜单、会员余额、卡项、优惠券、回访、屈光记录、转介与家庭关系都会并入保留客户，被并档案删除。</div>
+    ${groups.map((g) => `
+      <div class="dupe-group" data-group="${esc(g.groupId)}">
+        <div class="dupe-reasons">依据：${esc((g.reasons || []).join('；'))}</div>
+        ${g.items.map((it) => `
+          <label class="dupe-row">
+            <input type="radio" class="radio" name="keep_${esc(g.groupId)}" value="${esc(it.id)}" ${it.id === g.keepSuggestion ? 'checked' : ''}>
+            <div style="flex:1">
+              <div><b>${esc(it.name)}</b> <span class="muted">${esc(it.gender || '性别未填')} · ${it.age ? esc(it.age) + '岁' : '年龄未填'} · ${esc(it.phone || '无电话')} · ${esc(it.school || '无学校')}</span></div>
+              <div class="hint" style="margin-top:2px">来源：${esc(it.source || '—')}${it.sourceDetail ? ' / ' + esc(it.sourceDetail) : ''} · 配镜 ${it.orderCount} 单 / ${money(it.totalAmount)}${it.lastDate ? ' · 最近 ' + esc(it.lastDate) : ''}${it.remark ? ' · 备注：' + esc(it.remark) : ''}</div>
+            </div>
+          </label>`).join('')}
+        <div style="margin-top:8px;text-align:right"><button class="btn sm primary" data-merge-group="${esc(g.groupId)}">合并本组</button></div>
+      </div>`).join('')}` : '<div class="empty"><div class="big">✓</div>没有发现疑似重复客户</div>';
+  const { root, close } = openModal({
+    title: '重复客户合并',
+    subtitle: '人工确认每组保留哪一位，其余并入保留客户后删除',
+    body,
+    footer: `<button class="btn" data-cancel>关闭</button>`,
+    size: 'wide',
+  });
+  $('[data-cancel]', root).addEventListener('click', close);
+  $$('[data-merge-group]', root).forEach((btn) => btn.addEventListener('click', async () => {
+    const g = groups.find((x) => x.groupId === btn.dataset.mergeGroup);
+    if (!g) return;
+    const picked = $(`input[name="keep_${g.groupId}"]:checked`, root);
+    const keepId = picked ? picked.value : '';
+    const keep = g.items.find((x) => x.id === keepId);
+    const others = g.items.filter((x) => x.id !== keepId);
+    if (!keep || !others.length) return toast('请选择要保留的客户', 'error');
+    if (!confirm(`确定保留「${keep.name}」（${keep.phone || '无电话'}），把 ${others.map((o) => `「${o.name}」`).join('、')} 并入后删除？\n配镜单、会员余额/卡券、回访、屈光、转介与家庭关系都会转到保留客户名下，不可撤销。`)) return;
+    btn.disabled = true;
+    try {
+      const r = await api('/api/customers/merge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keepId, mergeIds: others.map((o) => o.id) }) });
+      const m = r.moved || {};
+      toast(`已合并 ${others.length} 位 → 「${r.keep.name}」（迁移配镜单 ${m.prescriptions || 0} 条${m.members ? '、会员 ' + m.members + ' 个' : ''}${m.cards ? '、卡项 ' + m.cards + ' 张' : ''}${m.followUps ? '、回访 ' + m.followUps + ' 条' : ''}）`);
+      close();
+      renderCustomers();
+      openDuplicateMerge();
+    } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+  }));
+}
+
 function openCustomerForm(c = null) {
   const s = state.settings;
   const body = `
@@ -904,11 +1005,12 @@ function openCustomerForm(c = null) {
       <div class="field"><label>性别</label><select class="select" id="cGender"><option value="">请选择</option><option ${c?.gender === '男' ? 'selected' : ''}>男</option><option ${c?.gender === '女' ? 'selected' : ''}>女</option></select></div>
       <div class="field"><label>年龄</label><input class="input" id="cAge" type="number" min="0" max="120" value="${esc(c?.age || '')}"></div>
       <div class="field"><label>电话</label><input class="input" id="cPhone" value="${esc(c?.phone || '')}"></div>
-      <div class="field"><label>学校</label><input class="input" id="cSchool" value="${esc(c?.school || '')}"></div>
+      <div class="field"><label>学校<span class="req-star">*</span></label><input class="input req" id="cSchool" value="${esc(c?.school || '')}" placeholder="学生填学校"></div>
       <div class="field"><label>来源</label><select class="select" id="cSource"><option value="">请选择</option>${(s.sources || []).map((x) => `<option ${c?.source === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div>
-      <div class="field span-2"><label>来源明细</label><input class="input" id="cSourceDetail" value="${esc(c?.sourceDetail || '')}" placeholder="推荐人 / 活动 / 团购单号"></div>
-      <div class="field span-4"><label>备注</label><textarea class="input" id="cRemark">${esc(c?.remark || '')}</textarea></div>
-    </div>`;
+      <div class="field span-2"><label>来源明细<span class="req-star">*</span></label><input class="input req" id="cSourceDetail" value="${esc(c?.sourceDetail || '')}" placeholder="推荐人 / 活动 / 团购单号"></div>
+      <div class="field span-4"><label>备注<span class="req-star">*</span></label><textarea class="input req" id="cRemark">${esc(c?.remark || '')}</textarea></div>
+    </div>
+    <div class="hint">带 <span class="req-star">*</span> 的是建议补充项（历史数据里最常空着），空着也能保存。</div>`;
   const { root, close } = openModal({
     title: c ? '编辑客户' : '新增客户',
     subtitle: c ? '客户档案会同步到历史配镜记录' : '先建档案，再开配镜单',
@@ -929,6 +1031,11 @@ function openCustomerForm(c = null) {
       remark: $('#cRemark', root).value.trim(),
     };
     if (!payload.name) return toast('姓名必填', 'error');
+    const miss = [];
+    if (!payload.school) miss.push('学校');
+    if (!payload.sourceDetail) miss.push('来源明细');
+    if (!payload.remark) miss.push('备注');
+    if (miss.length && !confirm('还有 ' + miss.length + ' 项没填：' + miss.join('、') + '。\n填上以后按这些字段筛选、导出才准。\n仍然保存吗？')) return;
     try {
       if (c) await api('/api/customers/' + c.id, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       else await api('/api/customers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
