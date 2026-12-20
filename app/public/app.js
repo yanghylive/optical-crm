@@ -157,6 +157,7 @@ const routes = {
   marketing: { title: '营销活动', sub: '优惠券、充值赠送、满减活动', render: renderMarketing },
   followups: { title: '回访提醒', sub: '该回访的客户，一个不漏', render: renderFollowups },
   staff: { title: '员工管理', sub: '医生、销售、制作人员', render: renderStaff },
+  knowledge: { title: '知识库同步', sub: '授权方圆知识库拉取 CRM 数据，自动同步并用 AI 分析', render: renderKnowledge },
   import: { title: '导入 / 导出', sub: '把原来的 Excel 平滑搬进来', render: renderImport },
 };
 
@@ -2005,6 +2006,264 @@ function openStaffForm(s = null) {
       close(); toast(s ? '员工已更新' : '员工已添加'); renderStaff();
     } catch (e) { toast(e.message, 'error'); }
   });
+}
+
+/* ---------------- 知识库同步 ---------------- */
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch (e) { /* 某些内嵌浏览器/权限场景降级 */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed'; ta.style.left = '-9999px'; ta.style.top = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch (e) { return false; }
+}
+function kbFmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('zh-CN', { hour12: false });
+}
+function kbFmtInt(n) { return Number(n || 0).toLocaleString('zh-CN'); }
+
+async function renderKnowledge() {
+  let cfg = await api('/api/kb/sync/config');
+  const optDefs = [
+    { key: 'overview', title: '经营总览与数据口径', desc: '核心指标、生命周期/RFM 分布、数据质量提示' },
+    { key: 'trends', title: '月度经营趋势', desc: '按月汇总配镜单量、金额、单均与消费客户数' },
+    { key: 'products', title: '品类 · 品牌 · 镜片 · 价格带', desc: '品类/产品类型、镜架品牌、镜片、公司、价格带结构' },
+    { key: 'customers', title: '客户画像与来源分析', desc: '来源渠道、性别年龄、复购率、Top 客户与高价值沉睡客户' },
+    { key: 'staff', title: '医生 · 销售 · 制作绩效', desc: '按人员汇总配镜单量、客户数和金额' },
+    { key: 'followups', title: '回访与复查待办', desc: '逾期待办、未来 7 天到期、复查完成率与重点名单' },
+    { key: 'details', title: '客户档案与配镜明细（64 个分片）', desc: '按客户编号稳定分片，可按客户姓名/来源/状态检索档案与历史配镜记录；首次同步较慢、占用向量额度最多' },
+  ];
+  const docKeyByOpt = { overview: 'crm-overview', trends: 'crm-trends', products: 'crm-products', customers: 'crm-customers', staff: 'crm-staff', followups: 'crm-followups' };
+  const docsForOpt = (key) => {
+    const docs = cfg.docs || [];
+    if (key === 'details') return docs.filter((d) => String(d.key).startsWith('crm-details-'));
+    return docs.filter((d) => d.key === docKeyByOpt[key]);
+  };
+  function paint() {
+    $('#topActions').innerHTML = '';
+    const r = cfg.recommended || {};
+    const optCards = optDefs.map((o) => {
+      const ds = docsForOpt(o.key);
+      const chars = ds.reduce((s, d) => s + Number(d.chars || 0), 0);
+      return `<label class="kb-opt ${o.key === 'details' ? 'kb-opt-wide' : ''}" for="kbOpt_${o.key}">
+        <input type="checkbox" id="kbOpt_${o.key}" data-kb-opt="${o.key}" ${cfg.options[o.key] ? 'checked' : ''}>
+        <span style="min-width:0">
+          <span class="kb-opt-title">${esc(o.title)} <span class="tag gray">${ds.length} 篇 · 约 ${kbFmtInt(chars)} 字</span></span>
+          <span class="kb-opt-desc" style="display:block">${esc(o.desc)}</span>
+        </span>
+      </label>`;
+    }).join('');
+    const authPanel = cfg.enabled ? `
+      <div class="panel">
+        <div class="panel-head">
+          <div><div class="panel-title">① 授权订阅源</div><div class="panel-sub">把只读订阅地址和授权请求头交给你的方圆知识库</div></div>
+          <span class="tag green"><span class="kb-status-dot"></span>授权已开启</span>
+        </div>
+        <div class="panel-body">
+          <div class="field">
+            <label>只读订阅源地址（固定不变，粘贴到「订阅源地址」）</label>
+            <div class="kb-url-row">
+              <input class="input kb-url" id="kbUrl" readonly value="${esc(cfg.feedUrl)}" onclick="this.select()">
+              <button class="btn primary" id="kbCopyUrl">复制地址</button>
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px">
+            <label>授权请求头值（等同于只读密钥，请勿泄露）</label>
+            <div class="kb-url-row">
+              <input class="input kb-url" id="kbAuthHeader" readonly value="${esc(cfg.authHeaderValue)}" onclick="this.select()">
+              <button class="btn primary" id="kbCopyHeader">复制请求头值</button>
+            </div>
+          </div>
+          <div class="hint">在知识库数据源的「自定义请求头（可选）」点「添加请求头」：Header 名称填 <b>Authorization</b>，Header 值粘贴上面复制的 <code>Bearer …</code>。</div>
+          <div class="kb-badge-row">
+            <span class="tag gray">令牌尾号 ${esc(cfg.tokenMasked)}</span>
+            <span class="tag gray">订阅源已被拉取 ${kbFmtInt(cfg.feedCount)} 次</span>
+            ${cfg.lastFeedAt ? `<span class="tag gray">最近拉取 ${esc(kbFmtTime(cfg.lastFeedAt))}</span>` : '<span class="tag orange">知识库尚未拉取过</span>'}
+          </div>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn sm" id="kbRotateBtn">轮换授权令牌</button>
+            <button class="btn sm danger" id="kbPauseBtn">暂停授权</button>
+          </div>
+          <div class="hint" style="margin-top:8px;line-height:1.65">轮换后旧令牌会立即失效：请到知识库数据源点「编辑」，在「凭据」处点「更换」并重新添加请求头（Header 名称 Authorization，Header 值填新的 Bearer 令牌），保存后点一次「立即同步」。订阅源地址不变，已有文档会原地更新，无需删除或重建知识库。</div>
+        </div>
+      </div>` : cfg.hasToken ? `
+      <div class="panel">
+        <div class="panel-head">
+          <div><div class="panel-title">① 授权订阅源</div><div class="panel-sub">授权已暂停</div></div>
+          <span class="tag orange">授权已暂停</span>
+        </div>
+        <div class="panel-body">
+          <div class="result-box err" style="margin-top:0">授权已暂停：方圆知识库现在无法拉取任何 CRM 数据。</div>
+          <div class="hint" style="margin-top:8px;line-height:1.65">恢复后沿用原订阅源地址与请求头（令牌尾号 ${esc(cfg.tokenMasked)}）；如果旧令牌可能已泄露，请改用「轮换授权令牌」。</div>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn primary" id="kbResumeBtn">恢复授权</button>
+            <button class="btn" id="kbRotateBtn">轮换授权令牌</button>
+          </div>
+        </div>
+      </div>` : `
+      <div class="panel">
+        <div class="panel-head">
+          <div><div class="panel-title">① 生成授权订阅源</div><div class="panel-sub">先授权，再把地址和请求头填进方圆知识库</div></div>
+          <span class="tag orange">尚未授权</span>
+        </div>
+        <div class="panel-body">
+          <div class="kb-note">点击生成后，CRM 会创建一条只读订阅源并生成授权请求头（令牌）。只有拿到该令牌的方圆知识库才能拉取本门店的同步文档；CRM 不会把登录密码或写权限交给知识库。</div>
+          <button class="btn primary" id="kbAuthBtn" style="margin-top:14px">生成知识库授权令牌</button>
+        </div>
+      </div>`;
+    const stepsPanel = `
+      <div class="panel">
+        <div class="panel-head">
+          <div><div class="panel-title">② 在方圆知识库中添加 RSS 数据源</div><div class="panel-sub">只需配置一次；之后由知识库按计划自动拉取</div></div>
+        </div>
+        <div class="panel-body">
+          <div class="kb-steps">
+            <div class="kb-step"><div class="kb-step-no">1</div><div class="kb-step-body"><div class="kb-step-title">打开方圆知识库，准备一个文档型知识库</div><div class="kb-step-text">在万象市集打开「方圆知识库（完整版）」，新建或进入一个文档型知识库，建议命名：${esc(r.knowledgeBaseName || '配镜CRM经营数据')}。</div></div></div>
+            <div class="kb-step"><div class="kb-step-no">2</div><div class="kb-step-body"><div class="kb-step-title">进入该知识库的「知识库设置 → 数据源」</div><div class="kb-step-text">打开知识库的「知识库设置」，在左侧「存储与数据」分组下点「数据源」，再点「添加数据源」；类型选择「RSS / Atom 订阅」，名称可填「配镜 CRM 经营数据」。</div></div></div>
+            <div class="kb-step"><div class="kb-step-no">3</div><div class="kb-step-body"><div class="kb-step-title">填写订阅源地址和授权请求头</div><div class="kb-step-text">把「只读订阅源地址」完整粘贴到「订阅源地址」；在「自定义请求头（可选）」点「添加请求头」：Header 名称填 <b>Authorization</b>，Header 值粘贴上面复制的 <code>Bearer …</code>（不要多填空格或其他字符）。</div></div></div>
+            <div class="kb-step"><div class="kb-step-no">4</div><div class="kb-step-body"><div class="kb-step-title">按推荐策略设置同步</div>
+              <div class="kb-settings-list">
+                <span class="k">同步频率</span><span>建议「每 6 小时」（可选：每 30 分钟 / 每小时 / 每 6 小时 / 每 12 小时 / 每天）</span>
+                <span class="k">同步模式</span><span>增量同步（只更新有变化的文档）</span>
+                <span class="k">冲突策略</span><span>覆盖更新</span>
+                <span class="k">同步删除</span><span>无需开启（RSS 订阅不会感知源端删除，开启也不会自动删除知识库里的旧文档）</span>
+              </div>
+              <div class="kb-step-text" style="margin-top:6px">保存后点「立即同步」（或创建时点「创建并立即同步」）。首次同步（尤其勾选客户档案与配镜明细时）需要几分钟；之后增量同步会很快。之后若修改了数据源设置，不会自动同步，需要再点一次「立即同步」。</div>
+            </div></div>
+            <div class="kb-step"><div class="kb-step-no">5</div><div class="kb-step-body"><div class="kb-step-title">回到知识库对话，开始用 AI 分析</div><div class="kb-step-text">在知识库新建对话并选中包含 CRM 数据的知识库，粘贴下方示例问题即可。自动定时同步需要方圆知识库处于运行状态；如果长时间没打开知识库，打开后点一次「立即同步」。</div></div></div>
+          </div>
+          <div class="kb-note" style="margin-top:12px">同步只新增和更新文档，不会自动删除：在 CRM 取消勾选某个板块或删除 CRM 数据后，知识库中已同步的旧文档会保留，需要在知识库的文档列表里手动删除（或删除该数据源后重新添加并同步）。</div>
+          <div class="hint" style="margin-top:10px;line-height:1.65">如果知识库提示同步失败：先确认 CRM 授权没有暂停、订阅源地址完整、请求头值是最新的 Bearer 令牌，然后重试「立即同步」。同步失败不会删除知识库已有文档。知识库会自动重试失败的同步；如果在自动重试前后又手动点「立即同步」，两次同步可能短暂重叠，日志里偶发 <code>ingest_failed</code> 或部分文档未更新，稍等约 1 分钟或再点一次「立即同步」即可恢复，不会产生重复文档。</div>
+        </div>
+      </div>`;
+    const optionsPanel = `
+      <div class="panel">
+        <div class="panel-head">
+          <div><div class="panel-title">同步内容范围</div><div class="panel-sub">选择要写入知识库的 CRM 文档；默认全部勾选</div></div>
+          <span class="tag gray" id="kbSelInfo"></span>
+        </div>
+        <div class="panel-body">
+          <div class="kb-opt-grid">${optCards}</div>
+          <label class="kb-opt kb-opt-wide kb-check-sensitive" for="kbOptPhone" style="margin-top:10px">
+            <input type="checkbox" id="kbOptPhone" ${cfg.options.includePhone ? 'checked' : ''}>
+            <span style="min-width:0">
+              <span class="kb-opt-title">客户明细与名单中包含完整手机号（敏感，默认关闭）</span>
+              <span class="kb-opt-desc" style="display:block">关闭时不会把任何手机号写入知识库；开启后，客户档案明细和消费 Top 20 等文档会包含手机号。请确认本机知识库与账号安全后再开启。</span>
+            </span>
+          </label>
+          <div class="hint" style="margin-top:10px;line-height:1.65">修改同步范围或手机号选项后，CRM 会标记文档变化，知识库下次同步（或点一次「立即同步」）时新增/更新对应文档。取消勾选某个板块不会删除知识库中已同步的旧文档，如需移除请到知识库手动删除；若要让知识库重新导入全部文档，可把数据源的同步模式临时改为「全量同步」并点「立即同步」（耗时较长）。</div>
+          <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn primary" id="kbSaveOpts">保存同步范围</button>
+            <span class="muted" style="font-size:11px">当前共 ${cfg.docCount} 篇候选文档，约 ${kbFmtInt(cfg.totalChars)} 字</span>
+          </div>
+        </div>
+      </div>`;
+    const questions = Array.isArray(cfg.questions) ? cfg.questions : [];
+    const qPanel = `
+      <div class="panel" style="margin-top:16px">
+        <div class="panel-head">
+          <div><div class="panel-title">③ 通过知识库分析 CRM 数据</div><div class="panel-sub">同步完成后，在方圆知识库中新建对话、选中该知识库，然后复制下面的问题提问</div></div>
+          <button class="btn sm" id="kbCopyAllQ">复制全部问题</button>
+        </div>
+        <div class="panel-body">
+          ${questions.map((q, i) => `<div class="kb-q"><div class="kb-q-text">${i + 1}. ${esc(q)}</div><button class="btn sm" data-copy-q="${i}">复制</button></div>`).join('')}
+          <div class="hint" style="margin-top:12px;line-height:1.65">提问时尽量写清时间范围或指标名（例如“2026 年”“会员来源”“客单价”），回答会更准确。知识库中的客户数据保存在本机，AI 问答时命中的片段会发送给平台模型服务生成回答。</div>
+        </div>
+      </div>`;
+    $('#view').innerHTML = `
+      <div class="panel">
+        <div class="panel-body" style="display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap">
+          <div style="width:42px;height:42px;border-radius:10px;background:var(--kaypal-accent-tint,#ebe7f4);color:var(--accent);display:grid;place-items:center;font-size:22px;flex:0 0 42px">▤</div>
+          <div style="flex:1;min-width:260px">
+            <div style="font-weight:700;font-size:15px;margin-bottom:5px">把 CRM 数据同步到「方圆知识库」，用 AI 分析门店经营</div>
+            <div class="kb-note">CRM 提供一条只读订阅源和授权请求头，方圆知识库通过原生「RSS / Atom 订阅」数据源自动拉取并向量化。CRM 登录密码和写权限不会交给知识库；知识库不会反向修改 CRM 数据。</div>
+            <div class="kb-badge-row">
+              <span class="tag ${cfg.enabled ? 'green' : (cfg.hasToken ? 'orange' : 'gray')}">${cfg.enabled ? '授权已开启' : (cfg.hasToken ? '授权已暂停' : '尚未授权')}</span>
+              <span class="tag gray">只读订阅源</span>
+              <span class="tag gray">${esc(r.versionRequirement || '方圆知识库')}</span>
+              <span class="tag gray">共 ${cfg.docCount} 篇候选文档 · 约 ${kbFmtInt(cfg.totalChars)} 字</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="kb-grid">
+        <div class="kb-col">${authPanel}${stepsPanel}</div>
+        <div class="kb-col">${optionsPanel}</div>
+      </div>
+      ${qPanel}`;
+
+    const updateSelInfo = () => {
+      const chosen = optDefs.filter((o) => { const el = $('#kbOpt_' + o.key); return el && el.checked; });
+      const selDocs = chosen.flatMap((o) => docsForOpt(o.key));
+      const chars = selDocs.reduce((s, d) => s + Number(d.chars || 0), 0);
+      const info = $('#kbSelInfo');
+      if (info) info.textContent = chosen.length ? `已选 ${chosen.length} 项 · ${selDocs.length} 篇 · 约 ${kbFmtInt(chars)} 字` : '至少选择一项';
+    };
+    updateSelInfo();
+    $$('[data-kb-opt]').forEach((el) => el.addEventListener('change', updateSelInfo));
+
+    const post = async (url, body, okMsg) => {
+      try {
+        cfg = await api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+        paint();
+        if (okMsg) toast(okMsg);
+      } catch (e) { toast(e.message, 'error'); }
+    };
+    const copyUrl = async () => {
+      if (!cfg.feedUrl) return toast('请先生成授权地址', 'error');
+      const ok = await copyText(cfg.feedUrl);
+      toast(ok ? '订阅地址已复制' : '复制失败，请手动选中地址复制', ok ? '' : 'error');
+    };
+    const copyHeader = async () => {
+      if (!cfg.authHeaderValue) return toast('请先生成授权令牌', 'error');
+      const ok = await copyText(cfg.authHeaderValue);
+      toast(ok ? '授权请求头值已复制，请粘贴到 Header 值' : '复制失败，请手动选中复制', ok ? '' : 'error');
+    };
+    const copyQ = async (q) => {
+      const ok = await copyText(q);
+      toast(ok ? '问题已复制，去知识库粘贴提问吧' : '复制失败，请手动复制', ok ? '' : 'error');
+    };
+    $('#kbAuthBtn')?.addEventListener('click', () => post('/api/kb/sync/authorize', {}, '授权令牌已生成，请按步骤配置到方圆知识库'));
+    $('#kbResumeBtn')?.addEventListener('click', () => post('/api/kb/sync/authorize', {}, '授权已恢复'));
+    $('#kbCopyUrl')?.addEventListener('click', copyUrl);
+    $('#kbCopyHeader')?.addEventListener('click', copyHeader);
+    $('#kbPauseBtn')?.addEventListener('click', () => {
+      if (confirm('暂停后方圆知识库将无法继续拉取 CRM 数据，确定暂停？')) post('/api/kb/sync/disable', {}, '授权已暂停');
+    });
+    $('#kbRotateBtn')?.addEventListener('click', () => {
+      if (confirm('轮换后旧令牌会立即失效，需要到知识库数据源里更新请求头（Header 名称 Authorization，Header 值填新令牌）并点「立即同步」。订阅地址不变，已有文档会原地更新。确定轮换？')) post('/api/kb/sync/authorize', { rotate: true }, '授权令牌已轮换，请更新知识库数据源的请求头');
+    });
+    $('#kbSaveOpts')?.addEventListener('click', async () => {
+      const options = {};
+      optDefs.forEach((o) => { const el = $('#kbOpt_' + o.key); options[o.key] = !!(el && el.checked); });
+      options.includePhone = !!$('#kbOptPhone')?.checked;
+      if (!optDefs.some((o) => options[o.key])) return toast('至少保留一项同步内容', 'error');
+      const btn = $('#kbSaveOpts');
+      if (btn) btn.disabled = true;
+      try {
+        cfg = await api('/api/kb/sync/config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ options }) });
+        paint();
+        toast('同步范围已保存，知识库下次同步时生效');
+      } catch (e) {
+        if (btn) btn.disabled = false;
+        toast(e.message, 'error');
+      }
+    });
+    $$('[data-copy-q]').forEach((btn) => btn.addEventListener('click', () => copyQ(questions[Number(btn.dataset.copyQ)] || '')));
+    $('#kbCopyAllQ')?.addEventListener('click', () => copyQ(questions.map((q, i) => `${i + 1}. ${q}`).join('\n')));
+  }
+  paint();
 }
 
 /* ---------------- 导入 / 导出 ---------------- */

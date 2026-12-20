@@ -339,7 +339,7 @@ function lanUrls() {
 }
 
 /* 健康检查：不返回任何业务数据，供 Docker / 负载均衡探活 */
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.6.4', time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.7.0', time: new Date().toISOString() }));
 
 app.post('/api/login', (req, res) => {
   const { password } = req.body || {};
@@ -350,6 +350,7 @@ app.post('/api/login', (req, res) => {
 
 app.use('/api', (req, res, next) => {
   if (req.path === '/login') return next();
+  if (req.path === '/kb/feed') return next(); // 知识库同步：只读订阅源用独立 Authorization: Bearer 令牌鉴权
   if (!authed(req)) return res.status(401).json({ error: '未登录' });
   next();
 });
@@ -361,6 +362,673 @@ app.post('/api/changePassword', (req, res) => {
   if (!newPassword || String(newPassword).length < 6) return res.status(400).json({ error: '新密码至少 6 位' });
   db.settings.auth.passwordHash = sha256(newPassword); db.settings.auth.mustChange = false; saveDB();
   res.json({ ok: true });
+});
+
+/* ---------------- 知识库同步：授权方圆知识库（RSS / Atom 数据源） ---------------- */
+/* 设计说明：方圆知识库完整版是每用户本机 WeKnora 运行时（仅监听 127.0.0.1），
+ * 云端 CRM 无法直接访问；且桌面壳禁止 remote-web 页面访问本机回环网络。
+ * 因此采用知识库原生支持的「RSS / Atom 订阅」数据源：CRM 提供只读、可撤销的
+ * 订阅源，知识库本地运行时按计划主动拉取并向量化。
+ * 订阅地址固定为 /api/kb/feed，令牌只放在 Authorization: Bearer 请求头（WeKnora
+ * 对 feed 请求附加自定义头，但对文章页不附加）；文档正文直接内嵌在 feed 的
+ * content:encoded 中（不带文章链接，避免抓取文章页时丢失鉴权头），因此轮换令牌
+ * 只需在知识库数据源里更新请求头，订阅地址与 guid 不变，文档可原地更新。
+ * 注意：WeKnora 的 RSS 连接器只做新增/更新（按 external_id + 覆盖更新），不会
+ * 产生源端删除事件；从 feed 中移除的分组或文档不会自动从知识库删除。 */
+const KB_DOC_BUCKETS = 64;
+const KB_DEFAULT_OPTIONS = Object.freeze({
+  overview: true, trends: true, products: true, customers: true,
+  staff: true, followups: true, details: true, includePhone: false,
+});
+const KB_QUESTIONS = [
+  '根据 CRM 数据，总结门店整体经营情况：客户总数、配镜单数、累计消费金额、客单价和复购率，并指出最需要关注的问题。',
+  '分析客户来源渠道：各来源的客户数、累计消费金额和平均消费分别是多少？哪个渠道的客户质量最高？',
+  '分析近 12 个月的配镜单量和金额趋势，哪个月最高、哪个月最低？结合数据说明可能的原因。',
+  '列出累计消费较高但超过半年没有到店的客户，按回访优先级排序，并给出回访建议。',
+  '分析品类、产品类型、镜架品牌、镜片和价格带的销售结构，哪些产品贡献最大？',
+  '总结回访和复查待办情况：哪些复查类型逾期最多？对门店下一步跟进有什么建议？',
+  '请查询客户「张三」的客户档案和历史配镜记录（如该客户存在）。',
+];
+function kbState() {
+  if (!db.knowledgeSync || typeof db.knowledgeSync !== 'object') {
+    db.knowledgeSync = {
+      token: '', enabled: false, options: { ...KB_DEFAULT_OPTIONS }, docVersions: {},
+      createdAt: '', updatedAt: '', rotatedAt: '', lastFeedAt: '', feedCount: 0,
+    };
+  }
+  const s = db.knowledgeSync;
+  if (!s.options || typeof s.options !== 'object') s.options = { ...KB_DEFAULT_OPTIONS };
+  for (const k of Object.keys(KB_DEFAULT_OPTIONS)) {
+    if (typeof s.options[k] !== 'boolean') s.options[k] = KB_DEFAULT_OPTIONS[k];
+  }
+  if (!s.docVersions || typeof s.docVersions !== 'object' || Array.isArray(s.docVersions)) s.docVersions = {};
+  if (typeof s.token !== 'string') s.token = '';
+  if (typeof s.enabled !== 'boolean') s.enabled = false;
+  if (typeof s.feedCount !== 'number') s.feedCount = 0;
+  return s;
+}
+function kbTokenMatch(presented, real) {
+  if (typeof presented !== 'string' || typeof real !== 'string' || !presented || !real) return false;
+  const a = crypto.createHash('sha256').update(presented).digest();
+  const b = crypto.createHash('sha256').update(real).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+function kbBaseUrl(req) {
+  const configured = String(process.env.PUBLIC_BASE_URL || (db.settings && db.settings.publicBaseUrl) || '').trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  const host = String((req.headers['x-forwarded-host'] || req.headers.host || 'localhost')).split(',')[0].trim();
+  const xfProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
+  const proto = xfProto === 'https' || xfProto === 'http' ? xfProto : (isLocal ? 'http' : 'https');
+  return `${proto}://${host}`;
+}
+function kbEsc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]));
+}
+function kbMoney(n) {
+  const v = Number(n || 0);
+  return '¥' + v.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
+function kbPct(part, total) {
+  return total ? ((part / total) * 100).toFixed(1) + '%' : '0.0%';
+}
+function kbTrunc(v, max) {
+  const s = String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+  return s.length > max ? s.slice(0, max) + '…' : s;
+}
+function kbUL(items) {
+  const list = (items || []).map((x) => String(x == null ? '' : x).trim().replace(/^-\s+/, '')).filter((x) => x !== '');
+  if (!list.length) return '';
+  return `<ul>${list.map((x) => `<li>${kbEsc(x)}</li>`).join('')}</ul>`;
+}
+function kbHash(s) {
+  return crypto.createHash('sha256').update(String(s)).digest('hex');
+}
+function kbGroupPrescriptions(list, keyFn, opts = {}) {
+  const map = new Map();
+  for (const p of list) {
+    let k = keyFn(p);
+    k = String(k == null ? '' : k).trim() || '未填写';
+    if (opts.skipEmpty && /^(未填写|无|—|-)$/.test(k)) continue;
+    if (!map.has(k)) map.set(k, { name: k, count: 0, amount: 0, customers: new Set() });
+    const g = map.get(k);
+    g.count += 1;
+    g.amount += Number(p.amount || 0);
+    if (p.customerId) g.customers.add(p.customerId);
+  }
+  return [...map.values()].map((g) => ({
+    name: g.name, count: g.count, amount: g.amount, avg: g.count ? g.amount / g.count : 0,
+    customerCount: g.customers.size,
+  }));
+}
+function kbGroupLines(groups, limit = 15, sortBy = 'count') {
+  const list = [...groups].sort((a, b) => sortBy === 'amount' ? (b.amount - a.amount || b.count - a.count) : (b.count - a.count || b.amount - a.amount)).slice(0, limit);
+  if (!list.length) return ['- 暂无数据'];
+  return list.map((g) => `- ${g.name}：${g.count} 单（${g.customerCount} 位客户），金额 ${kbMoney(g.amount)}，单均 ${kbMoney(g.avg)}`);
+}
+function kbAgeBucket(age) {
+  const s = String(age == null ? '' : age).trim();
+  if (!s) return '未知';
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) return '未知';
+  if (n < 12) return '儿童（<12岁）';
+  if (n < 18) return '青少年（12-17岁）';
+  if (n < 36) return '青年（18-35岁）';
+  if (n < 60) return '中年（36-59岁）';
+  return '老年（60岁及以上）';
+}
+function kbBuildDocs(optInput) {
+  const o = { ...KB_DEFAULT_OPTIONS, ...(optInput || {}) };
+  const today = todayISO();
+  const shop = (db.settings && db.settings.shopName) || '门店';
+  const customers = Array.isArray(db.customers) ? db.customers : [];
+  const prescriptions = Array.isArray(db.prescriptions) ? db.prescriptions : [];
+  const followUps = Array.isArray(db.followUps) ? db.followUps : [];
+  const byCust = groupPrescriptionsByCustomer();
+  const cmap = buildCustMap();
+  const th = lifecycleThresholds();
+  const rows = customers.map((c) => {
+    const ps = (byCust.get(c.id) || []).slice().sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
+    const st = custStats(c.id, byCust);
+    const score = rfmScores(ps, today);
+    return {
+      c, ps, orderCount: st.orderCount, totalAmount: st.totalAmount, lastDate: st.lastDate,
+      stage: computeStage(ps, today, th), rfmScore: score, segment: rfmSegment(score),
+      source: String(c.source || '').trim() || '未填写',
+      name: String(c.name || '').trim() || '未命名客户',
+    };
+  });
+  const totalAmount = prescriptions.reduce((s, p) => s + Number(p.amount || 0), 0);
+  const totalOrders = prescriptions.length;
+  const activeCustomers = rows.filter((r) => r.orderCount > 0).length;
+  const repeatCustomers = rows.filter((r) => r.orderCount >= 2).length;
+  const avgOrder = totalOrders ? totalAmount / totalOrders : 0;
+  const docs = [];
+  const add = (key, group, title, body) => {
+    const hash = kbHash(`${title}\n${body}`);
+    docs.push({ key, group, title, body, hash, chars: body.length + title.length });
+  };
+
+  /* 1. 经营总览与数据口径 */
+  if (o.overview) {
+    const stageNames = ['忠诚', '活跃', '新客', '沉睡', '流失', '潜在'];
+    const stageCounts = {};
+    for (const r of rows) stageCounts[r.stage] = (stageCounts[r.stage] || 0) + 1;
+    const segNames = ['重要价值', '重要保持', '重要挽留', '重要发展', '一般价值', '一般', '流失预警', '潜在'];
+    const segCounts = {};
+    for (const r of rows) segCounts[r.segment] = (segCounts[r.segment] || 0) + 1;
+    const dates = prescriptions.map((p) => String(p.date || '').slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+    const minDate = dates[0] || '—', maxDate = dates[dates.length - 1] || '—';
+    const negOrders = prescriptions.filter((p) => Number(p.amount || 0) < 0).length;
+    const zeroOrders = prescriptions.filter((p) => Number(p.amount || 0) === 0).length;
+    const missingAge = rows.filter((r) => String(r.c.age == null ? '' : r.c.age).trim() === '').length;
+    const missingSource = rows.filter((r) => r.source === '未填写').length;
+    const missingPhone = rows.filter((r) => !String(r.c.phone || '').trim()).length;
+    const staff = Array.isArray(db.staff) ? db.staff : [];
+    const members = Array.isArray(db.members) ? db.members : [];
+    const families = Array.isArray(db.families) ? db.families : [];
+    const parts = [];
+    parts.push(`<p>门店：${kbEsc(shop)}；数据截至：${today}（北京时间）。本文件由配镜 CRM 自动生成，用于在方圆知识库中分析门店经营数据。</p>`);
+    parts.push('<h2>核心指标</h2>');
+    parts.push(kbUL([
+      `客户档案总数：${rows.length} 位；其中有配镜记录的客户 ${activeCustomers} 位，复购客户（配镜 ≥2 次）${repeatCustomers} 位，占有消费客户 ${kbPct(repeatCustomers, activeCustomers)}。`,
+      `配镜单总数：${totalOrders} 单；累计消费金额 ${kbMoney(totalAmount)}；单均金额 ${kbMoney(avgOrder)}。`,
+      `配镜日期范围：${minDate} 至 ${maxDate}。`,
+      `会员档案：${members.length} 位；家庭账户：${families.length} 个；员工：${staff.length} 人。`,
+      `疑似重复客户：CRM 重复检测工具会识别同手机号/同姓名同性别/同姓名同学校等疑似重复档案；本同步不会自动合并。`,
+    ]));
+    parts.push('<h2>客户生命周期分布</h2>');
+    const stageParts = stageNames.filter((n) => stageCounts[n]).map((n) => `${n} ${stageCounts[n]} 位（${kbPct(stageCounts[n], rows.length)}）`);
+    parts.push(kbUL(stageParts.length ? [stageParts.join('；')] : ['暂无数据']));
+    parts.push('<h2>RFM 客户分层</h2>');
+    const segParts = segNames.filter((n) => segCounts[n]).map((n) => `${n} ${segCounts[n]} 位（${kbPct(segCounts[n], rows.length)}）`);
+    parts.push(kbUL(segParts.length ? [segParts.join('；')] : ['暂无数据']));
+    parts.push('<h2>数据口径</h2>');
+    parts.push(kbUL([
+      '金额口径：使用 CRM 配镜单的 amount 字段汇总；按原始记录统计，未剔除负金额（退单/冲减/调整）或历史导入异常单，解读时请结合数据质量提示。',
+      '时间口径：按配镜日期 date（YYYY-MM-DD）归属，日期为空或格式异常的单据不计入月度趋势；页面中的“数据截至”按北京时间。',
+      '客户口径：一个客户档案对应一位客户；同名客户可能不是同一人，需结合档案信息核对。',
+      '生命周期与 RFM：按 CRM 内置规则（最近消费时间、配镜次数、累计金额）动态计算，会随日期变化。',
+      '产品类型：配镜单未填写 productType 时，CRM 按品类、镜片、镜架等关键词推断（OK镜、离焦防控镜、隐形眼镜、视训、普通框架等）。',
+      '回访与复查：按各产品类型的随访模板和最近一次配镜推算应复查/回访时点；回访记录来自 CRM 的回访提醒。',
+    ]));
+    parts.push('<h2>数据质量提示</h2>');
+    parts.push(kbUL([
+      `负金额配镜单 ${negOrders} 单（占 ${kbPct(negOrders, totalOrders)}），零金额配镜单 ${zeroOrders} 单；合计统计中已保留原值。`,
+      `客户档案：年龄未填 ${missingAge} 位，来源未填 ${missingSource} 位，手机号未填 ${missingPhone} 位。`,
+      '部分历史导入单据的备注或日期可能包含原始日期/占位日期信息，涉及时间趋势时请留意异常值。',
+      '本数据集默认不包含客户手机号；如门店在 CRM 中开启了“包含手机号”，明细文档和客户名单中才会出现手机号。',
+    ]));
+    add('crm-overview', '概览', 'CRM经营总览与数据口径', parts.join('\n'));
+  }
+
+  /* 2. 月度经营趋势 */
+  if (o.trends) {
+    const months = new Map();
+    const years = new Map();
+    for (const p of prescriptions) {
+      const d = String(p.date || '');
+      const m = d.slice(0, 7);
+      if (!/^\d{4}-\d{2}$/.test(m)) continue;
+      const amt = Number(p.amount || 0);
+      if (!months.has(m)) months.set(m, { count: 0, amount: 0, customers: new Set() });
+      const g = months.get(m); g.count += 1; g.amount += amt; if (p.customerId) g.customers.add(p.customerId);
+      const y = m.slice(0, 4);
+      if (!years.has(y)) years.set(y, { count: 0, amount: 0, customers: new Set() });
+      const yg = years.get(y); yg.count += 1; yg.amount += amt; if (p.customerId) yg.customers.add(p.customerId);
+    }
+    const parts = [];
+    parts.push(`<p>门店：${kbEsc(shop)}；数据截至：${today}（北京时间）。按配镜日期 date 的月份汇总；金额为 CRM 的 amount 原值（可能含负金额/退单/历史导入数据）。</p>`);
+    parts.push('<h2>月度趋势（按时间升序）</h2>');
+    const mLines = [...months.keys()].sort().map((m) => {
+      const g = months.get(m);
+      return `- ${m}：配镜 ${g.count} 单，金额 ${kbMoney(g.amount)}，单均 ${kbMoney(g.count ? g.amount / g.count : 0)}，消费客户 ${g.customers.size} 位`;
+    });
+    parts.push(kbUL(mLines.length ? mLines : ['暂无有效日期可汇总']));
+    parts.push('<h2>年度汇总</h2>');
+    const yLines = [...years.keys()].sort().map((y) => {
+      const g = years.get(y);
+      return `- ${y} 年：配镜 ${g.count} 单，金额 ${kbMoney(g.amount)}，单均 ${kbMoney(g.count ? g.amount / g.count : 0)}，消费客户 ${g.customers.size} 位`;
+    });
+    parts.push(kbUL(yLines.length ? yLines : ['暂无数据']));
+    add('crm-trends', '经营', 'CRM月度经营趋势', parts.join('\n'));
+  }
+
+  /* 3. 品类、品牌、镜片与价格带 */
+  if (o.products) {
+    const amounts = prescriptions.map((p) => Number(p.amount || 0)).sort((a, b) => a - b);
+    const median = amounts.length ? (amounts.length % 2 ? amounts[(amounts.length - 1) / 2] : (amounts[amounts.length / 2 - 1] + amounts[amounts.length / 2]) / 2) : 0;
+    const cats = kbGroupPrescriptions(prescriptions, (p) => p.category || '未分类');
+    const ptypes = kbGroupPrescriptions(prescriptions, (p) => inferProductType(p));
+    const frames = kbGroupPrescriptions(prescriptions, (p) => p.frame, { skipEmpty: true });
+    const lenses = kbGroupPrescriptions(prescriptions, (p) => p.lens, { skipEmpty: true });
+    const companies = kbGroupPrescriptions(prescriptions, (p) => p.company, { skipEmpty: true });
+    const bandDefs = [
+      ['负金额（冲减/退单/调整）', (v) => v < 0],
+      ['0 元', (v) => v === 0],
+      ['1–499 元', (v) => v > 0 && v < 500],
+      ['500–999 元', (v) => v >= 500 && v < 1000],
+      ['1000–1999 元', (v) => v >= 1000 && v < 2000],
+      ['2000–3999 元', (v) => v >= 2000 && v < 4000],
+      ['4000 元及以上', (v) => v >= 4000],
+    ];
+    const bands = bandDefs.map(([name, test]) => {
+      let count = 0, amount = 0;
+      for (const p of prescriptions) { const v = Number(p.amount || 0); if (test(v)) { count += 1; amount += v; } }
+      return { name, count, amount, avg: count ? amount / count : 0, customerCount: 0 };
+    }).filter((g) => g.count > 0);
+    const parts = [];
+    parts.push(`<p>门店：${kbEsc(shop)}；数据截至：${today}（北京时间）。统计对象为全部配镜单（${totalOrders} 单）。金额为 amount 原值。</p>`);
+    parts.push('<h2>订单金额概况</h2>');
+    parts.push(kbUL([
+      `累计金额 ${kbMoney(totalAmount)}，单均 ${kbMoney(avgOrder)}，中位数 ${kbMoney(median)}，最低 ${amounts.length ? kbMoney(amounts[0]) : '—'}，最高 ${amounts.length ? kbMoney(amounts[amounts.length - 1]) : '—'}。`,
+    ]));
+    parts.push('<h2>品类分布</h2>');
+    parts.push(kbUL(kbGroupLines(cats, 20, 'count')));
+    parts.push('<h2>产品类型分布（含关键词推断）</h2>');
+    parts.push(kbUL(kbGroupLines(ptypes, 20, 'count')));
+    parts.push('<h2>价格带分布</h2>');
+    parts.push(kbUL(bands.length ? bands.map((g) => `- ${g.name}：${g.count} 单，金额 ${kbMoney(g.amount)}，单均 ${kbMoney(g.avg)}`) : ['暂无数据']));
+    parts.push('<h2>镜架 / 品牌 Top 15（按单量）</h2>');
+    parts.push(kbUL(kbGroupLines(frames, 15, 'count')));
+    parts.push('<h2>镜片 Top 15（按单量）</h2>');
+    parts.push(kbUL(kbGroupLines(lenses, 15, 'count')));
+    parts.push('<h2>镜片/供应商公司 Top 15（按单量）</h2>');
+    parts.push(kbUL(kbGroupLines(companies, 15, 'count')));
+    add('crm-products', '经营', 'CRM品类·品牌·镜片与价格分析', parts.join('\n'));
+  }
+
+  /* 4. 客户画像、来源、复购与重点名单 */
+  if (o.customers) {
+    const srcMap = new Map();
+    for (const r of rows) {
+      if (!srcMap.has(r.source)) srcMap.set(r.source, { name: r.source, count: 0, amount: 0, active: 0 });
+      const g = srcMap.get(r.source); g.count += 1; g.amount += r.totalAmount; if (r.orderCount > 0) g.active += 1;
+    }
+    const srcList = [...srcMap.values()].sort((a, b) => b.count - a.count || b.amount - a.amount);
+    const genderCount = { 男: 0, 女: 0, 未填: 0 };
+    for (const r of rows) { const gg = String(r.c.gender || '').trim(); if (gg === '男' || gg === '女') genderCount[gg] += 1; else genderCount['未填'] += 1; }
+    const ageOrder = ['儿童（<12岁）', '青少年（12-17岁）', '青年（18-35岁）', '中年（36-59岁）', '老年（60岁及以上）', '未知'];
+    const ageMap = {};
+    for (const r of rows) { const b = kbAgeBucket(r.c.age); ageMap[b] = (ageMap[b] || 0) + 1; }
+    const schoolMap = new Map();
+    for (const r of rows) { const s = String(r.c.school || '').trim(); if (s) schoolMap.set(s, (schoolMap.get(s) || 0) + 1); }
+    const schoolList = [...schoolMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
+    const dist = { 0: 0, 1: 0, 2: 0, '3-4': 0, '5+': 0 };
+    for (const r of rows) { if (!r.orderCount) dist[0] += 1; else if (r.orderCount === 1) dist[1] += 1; else if (r.orderCount === 2) dist[2] += 1; else if (r.orderCount <= 4) dist['3-4'] += 1; else dist['5+'] += 1; }
+    const phoneTag = (r) => (o.includePhone && String(r.c.phone || '').trim()) ? `（手机 ${String(r.c.phone).trim()}）` : '';
+    const topCustomers = rows.filter((r) => r.orderCount > 0).sort((a, b) => b.totalAmount - a.totalAmount || b.orderCount - a.orderCount).slice(0, 20);
+    const sleepers = rows.filter((r) => (r.stage === '沉睡' || r.stage === '流失') && r.orderCount > 0).sort((a, b) => b.totalAmount - a.totalAmount).slice(0, 20);
+    const parts = [];
+    parts.push(`<p>门店：${kbEsc(shop)}；数据截至：${today}（北京时间）。基于 ${rows.length} 位客户档案和 ${totalOrders} 条配镜记录汇总。</p>`);
+    parts.push('<h2>客户来源渠道</h2>');
+    parts.push(kbUL(srcList.map((g) => `- ${g.name}：${g.count} 位客户（有消费 ${g.active} 位），累计金额 ${kbMoney(g.amount)}，人均 ${kbMoney(g.count ? g.amount / g.count : 0)}`)));
+    parts.push('<h2>性别分布</h2>');
+    parts.push(kbUL([`男 ${genderCount['男']} 位；女 ${genderCount['女']} 位；未填 ${genderCount['未填']} 位`]));
+    parts.push('<h2>年龄分布</h2>');
+    parts.push(kbUL(ageOrder.filter((b) => ageMap[b]).map((b) => `- ${b}：${ageMap[b]} 位（${kbPct(ageMap[b], rows.length)}）`)));
+    parts.push('<h2>学校 / 单位 Top 12</h2>');
+    parts.push(kbUL(schoolList.length ? schoolList.map(([s, n]) => `- ${s}：${n} 位`) : ['暂无数据']));
+    parts.push('<h2>配镜次数分布与复购</h2>');
+    parts.push(kbUL([
+      `0 次（未配镜）${dist[0]} 位；1 次 ${dist[1]} 位；2 次 ${dist[2]} 位；3–4 次 ${dist['3-4']} 位；5 次及以上 ${dist['5+']} 位。`,
+      `复购客户（≥2 次）${repeatCustomers} 位，占有消费客户 ${kbPct(repeatCustomers, activeCustomers)}。`,
+    ]));
+    parts.push('<h2>客户生命周期分布</h2>');
+    const stageNames = ['忠诚', '活跃', '新客', '沉睡', '流失', '潜在'];
+    const stageCounts = {};
+    for (const r of rows) stageCounts[r.stage] = (stageCounts[r.stage] || 0) + 1;
+    parts.push(kbUL(stageNames.filter((n) => stageCounts[n]).map((n) => `- ${n}：${stageCounts[n]} 位（${kbPct(stageCounts[n], rows.length)}）`)));
+    parts.push('<h2>RFM 客户分层</h2>');
+    const segNames = ['重要价值', '重要保持', '重要挽留', '重要发展', '一般价值', '一般', '流失预警', '潜在'];
+    const segCounts = {};
+    for (const r of rows) segCounts[r.segment] = (segCounts[r.segment] || 0) + 1;
+    parts.push(kbUL(segNames.filter((n) => segCounts[n]).map((n) => `- ${n}：${segCounts[n]} 位（${kbPct(segCounts[n], rows.length)}）`)));
+    parts.push('<h2>累计消费 Top 20 客户</h2>');
+    parts.push(kbUL(topCustomers.length ? topCustomers.map((r, i) => {
+      const ga = [r.c.gender || '', String(r.c.age == null ? '' : r.c.age).trim() ? String(r.c.age).trim() + '岁' : ''].filter(Boolean).join('，');
+      return `${i + 1}. ${r.name}${phoneTag(r)}：${ga || '性别年龄未填'}；来源 ${r.source}；配镜 ${r.orderCount} 次，累计 ${kbMoney(r.totalAmount)}，最近 ${r.lastDate || '—'}；状态 ${r.stage}；RFM ${r.segment}`;
+    }) : ['暂无数据']));
+    parts.push('<h2>高价值沉睡 / 流失客户 Top 20（按累计消费）</h2>');
+    parts.push(kbUL(sleepers.length ? sleepers.map((r, i) => `${i + 1}. ${r.name}${phoneTag(r)}：累计 ${kbMoney(r.totalAmount)}，配镜 ${r.orderCount} 次，最近 ${r.lastDate || '—'}，来源 ${r.source}，状态 ${r.stage}，RFM ${r.segment}`) : ['暂无数据']));
+    add('crm-customers', '客户', 'CRM客户画像·来源·复购与重点名单', parts.join('\n'));
+  }
+
+  /* 5. 医生、销售、制作绩效 */
+  if (o.staff) {
+    const doctors = kbGroupPrescriptions(prescriptions, (p) => p.doctor);
+    const sales = kbGroupPrescriptions(prescriptions, (p) => p.sales);
+    const makers = kbGroupPrescriptions(prescriptions, (p) => p.maker);
+    const parts = [];
+    parts.push(`<p>门店：${kbEsc(shop)}；数据截至：${today}（北京时间）。按配镜单上的 doctor / sales / maker 字段汇总；金额为 amount 原值，可能含负金额或未填写人员。</p>`);
+    parts.push('<h2>医生 / 验光师（按金额降序 Top 30）</h2>');
+    parts.push(kbUL(kbGroupLines(doctors, 30, 'amount')));
+    parts.push('<h2>销售 / 导购（按金额降序 Top 40）</h2>');
+    parts.push(kbUL(kbGroupLines(sales, 40, 'amount')));
+    parts.push('<h2>制作 / 加工（按金额降序 Top 20）</h2>');
+    parts.push(kbUL(kbGroupLines(makers, 20, 'amount')));
+    add('crm-staff', '员工', 'CRM医生·销售·制作绩效', parts.join('\n'));
+  }
+
+  /* 6. 回访与复查待办 */
+  if (o.followups) {
+    let sugg = [];
+    let compliance = { due: 0, onTime: 0, rate: 0 };
+    try { sugg = followupSuggestions(); } catch (e) { console.error('[kb-sync] followupSuggestions failed', e); }
+    try { compliance = reviewCompliance(); } catch (e) { console.error('[kb-sync] reviewCompliance failed', e); }
+    const fStatus = {};
+    const fType = {};
+    for (const f of followUps) {
+      const st = String(f.status || '未知');
+      fStatus[st] = (fStatus[st] || 0) + 1;
+      const tp = String(f.type || '未填写');
+      fType[tp] = (fType[tp] || 0) + 1;
+    }
+    const dueList = sugg.filter((s) => s.dueDate <= today);
+    const overdue = sugg.filter((s) => s.overdue || s.daysDiff < 0);
+    const soon = sugg.filter((s) => !s.overdue && s.daysDiff >= 0 && s.daysDiff <= 7);
+    const byPT = new Map();
+    for (const s of sugg) {
+      const k = s.productType || '其他';
+      if (!byPT.has(k)) byPT.set(k, { count: 0, overdue: 0 });
+      const g = byPT.get(k); g.count += 1; if (s.overdue || s.daysDiff < 0) g.overdue += 1;
+    }
+    const byStage = new Map();
+    for (const s of sugg) {
+      const k = `${s.productType || '其他'}·${s.stageLabel || s.type || '待回访'}`;
+      byStage.set(k, (byStage.get(k) || 0) + 1);
+    }
+    const overdueTop = [...overdue].sort((a, b) => a.daysDiff - b.daysDiff).slice(0, 20);
+    const soonTop = [...soon].sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate))).slice(0, 15);
+    const parts = [];
+    parts.push(`<p>门店：${kbEsc(shop)}；数据截至：${today}（北京时间）。回访/复查待办按 CRM 各产品类型随访模板与最近一次配镜推算。</p>`);
+    parts.push('<h2>总体情况</h2>');
+    parts.push(kbUL([
+      `应回访/复查待办总数：${sugg.length} 项；其中已到期（应做日期 ≤ 今天）${dueList.length} 项，已逾期 ${overdue.length} 项，未来 7 天内到期 ${soon.length} 项。`,
+      `防控/OK镜复查完成率：到期 ${compliance.due} 项，按时完成 ${compliance.onTime} 项，完成率 ${(Number(compliance.rate || 0) * 100).toFixed(1)}%。`,
+      `CRM 回访记录总数：${followUps.length} 条；状态分布：${Object.keys(fStatus).length ? Object.entries(fStatus).map(([k, v]) => `${k} ${v} 条`).join('；') : '暂无'}。`,
+    ]));
+    parts.push('<h2>按产品类型</h2>');
+    parts.push(kbUL([...byPT.entries()].sort((a, b) => b[1].count - a[1].count).map(([k, v]) => `- ${k}：待办 ${v.count} 项，其中逾期 ${v.overdue} 项`)));
+    parts.push('<h2>按复查/回访节点 Top 15</h2>');
+    parts.push(kbUL([...byStage.entries()].sort((a, b) => b[1] - a[1]).slice(0, 15).map(([k, v]) => `- ${k}：${v} 项`)));
+    parts.push('<h2>逾期最久 Top 20</h2>');
+    parts.push(kbUL(overdueTop.length ? overdueTop.map((s) => `- ${s.customerName || '未知客户'}｜${s.productType || '其他'}·${s.stageLabel || s.type || '待回访'}｜应做日期 ${s.dueDate}｜已逾期 ${Math.abs(Number(s.daysDiff || 0))} 天｜上次配镜 ${s.lastDate || '—'}`) : ['暂无逾期待办']));
+    parts.push('<h2>未来 7 天到期 Top 15</h2>');
+    parts.push(kbUL(soonTop.length ? soonTop.map((s) => `- ${s.customerName || '未知客户'}｜${s.productType || '其他'}·${s.stageLabel || s.type || '待回访'}｜应做日期 ${s.dueDate}（还有 ${s.daysDiff} 天）｜上次配镜 ${s.lastDate || '—'}`) : ['暂无即将到期待办']));
+    parts.push('<h2>回访记录类型 Top 15</h2>');
+    parts.push(kbUL(Object.entries(fType).sort((a, b) => b[1] - a[1]).slice(0, 15).map(([k, v]) => `- ${k}：${v} 条`)));
+    add('crm-followups', '回访', 'CRM回访与复查待办', parts.join('\n'));
+  }
+
+  /* 7. 客户档案与配镜明细（稳定分片，便于按客户姓名检索） */
+  if (o.details) {
+    const buckets = Array.from({ length: KB_DOC_BUCKETS }, () => []);
+    for (const r of rows) {
+      const h = crypto.createHash('md5').update(String(r.c.id || r.name || '')).digest('hex');
+      const idx = parseInt(h.slice(0, 8), 16) % KB_DOC_BUCKETS;
+      buckets[idx].push(r);
+    }
+    for (let i = 0; i < KB_DOC_BUCKETS; i++) {
+      const list = buckets[i];
+      if (!list.length) continue;
+      list.sort((a, b) => String(a.name).localeCompare(String(b.name), 'zh-CN') || String(a.c.id || '').localeCompare(String(b.c.id || '')));
+      let orderCount = 0;
+      for (const r of list) orderCount += r.ps.length;
+      const parts = [];
+      parts.push(`<p>本分片收录 ${list.length} 位客户、${orderCount} 条配镜记录（按客户编号稳定分片，共 ${KB_DOC_BUCKETS} 片）。用于按姓名、来源、状态等检索客户档案及历史配镜记录。</p>`);
+      for (const r of list) {
+        const c = r.c;
+        const tag = `【${r.name}】`;
+        parts.push(`<h3>${kbEsc(r.name)}</h3>`);
+        const info = [
+          `性别：${String(c.gender || '').trim() || '未填'}`,
+          `年龄：${String(c.age == null ? '' : c.age).trim() || '未填'}`,
+          `来源：${r.source}${String(c.sourceDetail || '').trim() ? '（' + String(c.sourceDetail).trim() + '）' : ''}`,
+        ];
+        if (String(c.school || '').trim()) info.push(`学校/单位：${String(c.school).trim()}`);
+        if (String(c.createdAt || '').trim()) info.push(`建档日期：${String(c.createdAt).slice(0, 10)}`);
+        if (o.includePhone && String(c.phone || '').trim()) info.push(`手机：${String(c.phone).trim()}`);
+        // 每行都带客户姓名：文档较长被切成多个分块时，任一命中块都能明确对应到客户
+        const lines = [
+          `${tag}基本信息：${info.join('；')}`,
+          `${tag}消费概览：配镜 ${r.orderCount} 次；累计金额 ${kbMoney(r.totalAmount)}；最近配镜 ${r.lastDate || '—'}；单均 ${kbMoney(r.orderCount ? r.totalAmount / r.orderCount : 0)}；客户状态 ${r.stage}；RFM ${r.segment}（R${r.rfmScore.R} F${r.rfmScore.F} M${r.rfmScore.M}）`,
+        ];
+        if (String(c.remark || '').trim()) lines.push(`${tag}备注：${kbTrunc(c.remark, 120)}`);
+        if (String(c.referredBy || '').trim()) {
+          const ref = cmap.get(c.referredBy);
+          if (ref && String(ref.name || '').trim()) lines.push(`${tag}推荐人：${String(ref.name).trim()}`);
+        }
+        if (r.ps.length) {
+          lines.push(`${tag}配镜记录（按日期升序）：`);
+          for (const p of r.ps) {
+            const bits = [String(p.date || '—')];
+            if (String(p.category || '').trim()) bits.push(String(p.category).trim());
+            if (String(p.productType || '').trim()) bits.push(String(p.productType).trim());
+            bits.push('金额 ' + kbMoney(p.amount));
+            if (String(p.frame || '').trim()) bits.push('镜架/品牌 ' + String(p.frame).trim());
+            if (String(p.model || '').trim()) bits.push('型号 ' + String(p.model).trim());
+            if (String(p.lens || '').trim()) bits.push('镜片 ' + String(p.lens).trim());
+            if (String(p.company || '').trim()) bits.push('公司 ' + String(p.company).trim());
+            if (String(p.doctor || '').trim()) bits.push('医生 ' + String(p.doctor).trim());
+            if (String(p.sales || '').trim()) bits.push('销售 ' + String(p.sales).trim());
+            if (String(p.maker || '').trim()) bits.push('制作 ' + String(p.maker).trim());
+            if (String(p.sphR || '').trim() || String(p.sphL || '').trim()) bits.push(`屈光 R:${String(p.sphR || '—').trim()} L:${String(p.sphL || '—').trim()}`);
+            if (String(p.remark || '').trim()) bits.push('备注 ' + kbTrunc(p.remark, 80));
+            lines.push(`${tag}${bits.join('｜')}`);
+          }
+        } else {
+          lines.push(`${tag}配镜记录：暂无`);
+        }
+        parts.push(kbUL(lines));
+      }
+      const no = String(i + 1).padStart(2, '0');
+      add(`crm-details-${no}`, '明细', `CRM客户档案与配镜明细 · 分片 ${no}/${KB_DOC_BUCKETS}`, parts.join('\n'));
+    }
+  }
+  return docs;
+}
+function kbStampDocVersions(docs, s) {
+  const nowMs = Date.now();
+  const next = {};
+  let changed = false;
+  for (const d of docs) {
+    const prev = s.docVersions[d.key];
+    let updatedAt;
+    if (prev && prev.hash === d.hash && typeof prev.updatedAt === 'string' && prev.updatedAt) {
+      updatedAt = prev.updatedAt;
+    } else {
+      let ts = nowMs;
+      if (prev && prev.updatedAt) {
+        const prevSec = Math.floor(Date.parse(prev.updatedAt) / 1000);
+        if (Number.isFinite(prevSec) && prevSec >= Math.floor(ts / 1000)) ts = (prevSec + 1) * 1000;
+      }
+      updatedAt = new Date(ts).toISOString();
+      changed = true;
+    }
+    next[d.key] = { hash: d.hash, updatedAt };
+  }
+  if (Object.keys(s.docVersions).length !== Object.keys(next).length) changed = true;
+  s.docVersions = next;
+  return changed;
+}
+function kbRenderFeedContentHtml(doc) {
+  return `<h1>${kbEsc(doc.title)}</h1>${doc.body}`;
+}
+function kbHeaderToken(req) {
+  const h = String(req.headers.authorization || '').trim();
+  const m = /^Bearer\s+(.+)$/i.exec(h);
+  return m ? m[1].trim() : '';
+}
+function kbFeedError(res, status, message) {
+  res.status(status);
+  res.set('Content-Type', 'text/plain; charset=utf-8');
+  res.set('Cache-Control', 'no-store');
+  res.set('X-Robots-Tag', 'noindex, nofollow');
+  res.send(message);
+}
+function kbConfigPayload(req) {
+  const s = kbState();
+  const docs = kbBuildDocs(s.options);
+  const base = kbBaseUrl(req);
+  const groups = {};
+  for (const d of docs) {
+    const g = groups[d.group] || (groups[d.group] = { docCount: 0, chars: 0 });
+    g.docCount += 1;
+    g.chars += d.chars;
+  }
+  return {
+    enabled: !!(s.token && s.enabled),
+    hasToken: !!s.token,
+    tokenMasked: s.token ? `${s.token.slice(0, 4)}…${s.token.slice(-4)}` : '',
+    feedUrl: s.token && s.enabled ? `${base}/api/kb/feed` : '',
+    authHeaderName: s.token ? 'Authorization' : '',
+    authHeaderValue: s.token ? `Bearer ${s.token}` : '',
+    baseUrl: base,
+    options: { ...s.options },
+    groups,
+    docCount: docs.length,
+    totalChars: docs.reduce((n, d) => n + d.chars, 0),
+    docs: docs.map((d) => ({ key: d.key, group: d.group, title: d.title, chars: d.chars })),
+    lastFeedAt: s.lastFeedAt || '',
+    feedCount: s.feedCount || 0,
+    createdAt: s.createdAt || '',
+    updatedAt: s.updatedAt || '',
+    rotatedAt: s.rotatedAt || '',
+    versionCount: Object.keys(s.docVersions || {}).length,
+    recommended: {
+      knowledgeBaseName: '配镜CRM经营数据',
+      schedule: '0 0 */6 * * *',
+      scheduleLabel: '每 6 小时',
+      scheduleOptions: ['每 30 分钟', '每 1 小时', '每 6 小时', '每 12 小时', '每天 02:00'],
+      syncMode: 'incremental',
+      syncModeLabel: '增量同步',
+      conflictStrategy: 'overwrite',
+      conflictLabel: '覆盖更新',
+      syncDeletions: false,
+      versionRequirement: '方圆知识库 0.9.4 及以上（已适配 0.9.5 界面）',
+    },
+    questions: KB_QUESTIONS,
+  };
+}
+
+/* 知识库同步管理接口（需 CRM 登录） */
+app.get('/api/kb/sync/config', (req, res) => res.json(kbConfigPayload(req)));
+app.post('/api/kb/sync/config', (req, res) => {
+  try {
+    const b = req.body || {};
+    const src = (b.options && typeof b.options === 'object') ? b.options : b;
+    const s = kbState();
+    const next = { ...s.options };
+    for (const k of Object.keys(KB_DEFAULT_OPTIONS)) {
+      if (src[k] !== undefined) {
+        if (typeof src[k] !== 'boolean') return res.status(400).json({ error: `同步选项 ${k} 必须是布尔值` });
+        next[k] = src[k];
+      }
+    }
+    if (!next.overview && !next.trends && !next.products && !next.customers && !next.staff && !next.followups && !next.details) {
+      return res.status(400).json({ error: '至少保留一项同步内容' });
+    }
+    if (JSON.stringify(next) !== JSON.stringify(s.options)) {
+      s.options = next;
+      s.updatedAt = new Date().toISOString();
+      saveDB();
+    }
+    res.json(kbConfigPayload(req));
+  } catch (e) {
+    console.error('[kb-sync] save config failed', e);
+    res.status(500).json({ error: '保存知识库同步设置失败：' + e.message });
+  }
+});
+app.post('/api/kb/sync/authorize', (req, res) => {
+  try {
+    const b = req.body || {};
+    const s = kbState();
+    const rotate = b.rotate === true;
+    const now = new Date().toISOString();
+    if (!s.token) {
+      s.token = crypto.randomBytes(24).toString('base64url');
+      s.docVersions = {};
+      s.rotatedAt = now;
+    } else if (rotate) {
+      s.token = crypto.randomBytes(24).toString('base64url');
+      s.rotatedAt = now;
+    }
+    s.enabled = true;
+    if (!s.createdAt) s.createdAt = now;
+    s.updatedAt = now;
+    saveDB();
+    res.json(kbConfigPayload(req));
+  } catch (e) {
+    console.error('[kb-sync] authorize failed', e);
+    res.status(500).json({ error: '生成知识库授权地址失败：' + e.message });
+  }
+});
+app.post('/api/kb/sync/disable', (req, res) => {
+  try {
+    const s = kbState();
+    s.enabled = false;
+    s.updatedAt = new Date().toISOString();
+    saveDB();
+    res.json(kbConfigPayload(req));
+  } catch (e) {
+    res.status(500).json({ error: '暂停知识库授权失败：' + e.message });
+  }
+});
+/* 只读订阅源（无需 CRM 会话，由 Authorization: Bearer 令牌鉴权；仅返回知识库同步文档）
+   订阅地址固定为 /api/kb/feed，令牌放在请求头中：轮换令牌时知识库只需更新请求头，
+   订阅地址不变，WeKnora 的 external_id 保持稳定，文档可原地更新。 */
+app.get('/api/kb/feed', (req, res) => {
+  const s = kbState();
+  if (!s.enabled || !s.token) return kbFeedError(res, 403, 'knowledge sync is disabled');
+  const presented = kbHeaderToken(req);
+  if (!presented || !kbTokenMatch(presented, s.token)) {
+    res.set('WWW-Authenticate', 'Bearer realm="crm-knowledge"');
+    return kbFeedError(res, 401, 'unauthorized');
+  }
+  try {
+    const docs = kbBuildDocs(s.options);
+    kbStampDocVersions(docs, s);
+    s.lastFeedAt = new Date().toISOString();
+    s.feedCount = (s.feedCount || 0) + 1;
+    saveDB();
+    const base = kbBaseUrl(req);
+    const shop = (db.settings && db.settings.shopName) || '门店';
+    const items = docs.map((d) => {
+      const v = s.docVersions[d.key] || { updatedAt: new Date().toISOString() };
+      const html = kbRenderFeedContentHtml(d).replace(/]]>/g, ']]]]><![CDATA[>');
+      return [
+        '<item>',
+        `<title>${kbEsc(d.title)}</title>`,
+        `<guid isPermaLink="false">${kbEsc('crm:' + d.key.replace(/^crm-/, ''))}</guid>`,
+        `<pubDate>${new Date(v.updatedAt).toUTCString()}</pubDate>`,
+        `<description>${kbEsc('配镜 CRM 同步文档：' + d.title)}</description>`,
+        `<content:encoded><![CDATA[${html}]]></content:encoded>`,
+        '</item>',
+      ].join('');
+    }).join('\n');
+    const lastMs = docs.reduce((max, d) => {
+      const t = Date.parse((s.docVersions[d.key] || {}).updatedAt || '');
+      return Number.isFinite(t) && t > max ? t : max;
+    }, 0);
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
+<title>${kbEsc(shop + ' · CRM数据同步')}</title>
+<link>${kbEsc(base)}</link>
+<description>${kbEsc('配镜 CRM 只读数据源：用于方圆知识库分析门店经营与客户数据')}</description>
+<language>zh-CN</language>
+<lastBuildDate>${new Date(lastMs || Date.now()).toUTCString()}</lastBuildDate>
+${items}
+</channel></rss>`;
+    res.set('Content-Type', 'application/rss+xml; charset=utf-8');
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Robots-Tag', 'noindex, nofollow');
+    res.set('Referrer-Policy', 'no-referrer');
+    res.send(xml);
+  } catch (e) {
+    console.error('[kb-sync] feed failed', e);
+    kbFeedError(res, 500, 'feed generation failed');
+  }
 });
 
 /* ---------------- 回访提醒 ---------------- */
