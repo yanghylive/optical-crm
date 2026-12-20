@@ -6,6 +6,50 @@
 
 ---
 
+## 〇七、v1.7.0 知识库同步：CRM 授权导入方圆知识库 + AI 分析（2026-12-21 00:51 北京时间）
+
+**代码**：GitHub commit `08a64a8`（feat: v1.7.0 知识库同步（固定订阅源 + 请求头令牌 + RSS 内嵌正文））。部署后 health 返回 `1.7.0`。
+
+**目标**：打通 CRM 与「万象市集里的方圆知识库（完整版）」，让 CRM 授权后把数据直连导入知识库并定时同步，再用知识库 AI 分析 CRM 数据（店主原话：「让CRM可以授权直接导入知识库，并设置同步。然后可以通过知识库分析CRM数据」）。
+
+**方案（未修改平台、桌面壳、知识库或 WeKnora 任何源码）**：
+- 方圆知识库是每用户本机 WeKnora 运行时（仅监听 `127.0.0.1:8477`），桌面壳禁止 remote-web 页面访问回环网络，且知识库 manifest `interop` 为空 → 由 CRM 提供只读 **RSS / Atom 订阅源**，知识库用原生 RSS 数据源按计划主动拉取并向量化。
+- 订阅地址固定为 `${base}/api/kb/feed`，令牌放在 `Authorization: Bearer <token>` 请求头（WeKnora 只对 feed 请求附加自定义请求头，不附加文章页请求头）；正文直接内嵌在 `<content:encoded>` 的 HTML 中，item 不含 `<link>`。
+- 轮换令牌只需在知识库数据源里更换请求头，订阅地址与 item `guid`（`crm:<key>`）不变 → WeKnora `external_id` 稳定 → 增量同步原地更新，不产生重复文档。
+
+**内容**：
+- **后端**（`app/server.js`，知识库同步块约 367–1032 行）：
+  - `db.knowledgeSync` 状态（`token/enabled/options/docVersions/createdAt/updatedAt/rotatedAt/lastFeedAt/feedCount`），`kbState()` 对老库自动补默认值；`options` 7 个板块默认全开，`includePhone` 默认关闭（关闭时不写入任何手机号）。
+  - `kbBuildDocs(options)`：6 篇经营分析文档（概览/趋势/产品/客户/员工/回访，含数据口径与数据质量提示）+ 按客户 ID MD5 稳定分片的明细文档（最多 64 片，每行带 `【姓名】` 前缀便于长文档分块检索）；生产真实数据生成 **70 篇 / 1,886,056 字**（6 + 64 片）。
+  - `kbStampDocVersions()` 以内容 SHA-256 哈希只在文档内容变化时推进 `pubDate`；保存同步选项不再清空 `docVersions`（仅新增/取消板块的文档新打时间戳）。
+  - 管理接口（需 CRM 登录）：`GET/POST /api/kb/sync/config`、`POST /api/kb/sync/authorize`（首次生成/恢复、`{rotate:true}` 轮换）、`POST /api/kb/sync/disable`。
+  - 只读订阅源 `GET /api/kb/feed`（认证中间件放行，独立令牌校验，SHA-256 + `timingSafeEqual`）：未授权/暂停 403，缺失或错误 Bearer 401（`WWW-Authenticate: Bearer realm="crm-knowledge"`），正确 200 `application/rss+xml; charset=utf-8`；响应 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`、`Referrer-Policy: no-referrer`。
+  - 已移除旧 token-in-URL 订阅/文章页路由与 `POST /api/kb/sync/reset`。
+- **前端**（`app/public/app.js` `renderKnowledge` + `index.html` 导航 + `styles.css` `.kb-*`）：
+  - 侧边栏新增「知识库同步」`#/knowledge`：① 授权面板（只读订阅源地址 + 授权请求头值，均可一键复制；令牌尾号/拉取次数/最近拉取；轮换、暂停/恢复）；② 五步配置指引（含 0.9.5 界面「自定义请求头」填法）；同步内容范围（7 个板块 + 敏感手机号开关 + 保存）；③ 示例问题（7 条，单条/全部复制）。
+  - 失败排查提示写明：失败不删文档、知识库会自动重试；自动重试与手动「立即同步」重叠时日志可能偶发 `ingest_failed` 或部分文档未更新，稍等约 1 分钟或再点一次即可恢复，不会产生重复文档。
+
+**本机测试（隔离测试环境，生产零写入）**：
+- **端到端 73 项断言全过**（本机隔离 WeKnora 0.9.4 探针 + 模拟模型）：首次同步 `created:34`（演示库 28 片明细），34 篇 parse/summary 全部 completed、channel=rss；改客户备注仅对应明细/客户文档 `updated:1`；缩小范围/取消板块后知识库仍保留旧文档（RSS 无删除事件）；轮换后旧令牌 401、新令牌 200、feed 地址与 guid 不变，更新数据源凭据后同步 `total:0` 无重复；暂停后 feed 403、同步 failed 且 34 篇文档保留，恢复后失败任务由 Asynq 自动重试成功；开/关手机号各 `total:29, updated:29, failed:0`，总分片仍 34 篇，关闭后手机号从全部 chunks 消失；临时切「全量同步」`total:34, updated:34` 无重复。
+- 接口测试 `crm_kb_test.mjs` 65 项全过；浏览器本地交互（生成授权/复制地址与请求头/保存选项/暂停/恢复/轮换）与 390px 窄屏无横向溢出通过。
+- **已知限制（已写入 UI 与交接文档）**：
+  - WeKnora RSS 连接器只新增/更新、不产生删除事件 → 取消板块、缩小范围或删除 CRM 数据后，知识库旧文档需手动删除（或删数据源重建）。
+  - 并发同步竞态：WeKnora `ReplaceKnowledge` 用 `WHERE updated_at = before.UpdatedAt` 乐观锁；失败任务 5 秒后自动重试，若与手动「立即同步」重叠，部分项会报 `knowledge changed during replacement`（`ingest_failed`），由 Asynq 自动重试恢复，不会产生重复文档。
+  - 暂停授权（403）后同步失败不删除已有文档；删除数据源/知识库也不会删除已导入的独立文档。
+
+**部署**：GitHub codeload `08a64a8d3a6a487e007fb93d3e22ac41aad1609c` + 1Panel 临时 shell 计划任务 id=15（spec `0 0 1 1 *`，已删除）：脚本开头 `exec > /opt/optical-crm/.out 2>&1`；备份 `app` → `app.bak-20261221-005054`、`data/db.json` → `/tmp/db.json.bak-20261221-005054`；替换 `app/`（保留 `node_modules`，删除 `app/data`）→ `chown -R 1000:1000 app` → `docker compose build --no-cache optical` → `docker compose up -d optical` → 轮询 health 到 `1.7.0`；清理 `/tmp` 临时包、解包目录与 db 备份。**现有启动逻辑会 `saveDB()` 重写同内容**：`data/db.json` 保持 **6173684 字节**，mtime 更新为 `2026-12-21 00:51:13`，内容无变化。
+
+**线上验收（公网只读，34/34 通过，未写入任何业务数据）**：
+- `/api/health` = `1.7.0`；`index.html` 含「知识库同步」导航；`app.js` 含 `renderKnowledge`/`kbAuthHeader`/复制请求头值/失败自动重试提示，且已无「重置文档版本」；`styles.css` 含 `.kb-url-row/.kb-badge-row`。
+- 登录后 `GET /api/kb/sync/config` 200：初始 `enabled=false, hasToken=false, feedUrl=''`，`recommended.syncDeletions=false`、`syncMode=incremental`、`conflictStrategy=overwrite`、版本要求「方圆知识库 0.9.4 及以上（已适配 0.9.5 界面）」；文档计划 **70 篇**（概览 1 + 经营 2 + 客户 1 + 员工 1 + 回访 1 + 明细 64）共 **1,886,056 字**；7 条示例问题。
+- `GET /api/kb/feed`（未授权、带任意 Bearer 均为 403 `knowledge sync is disabled`），响应 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`；旧 `/api/kb/feed/<token>` 不再输出 RSS（无 CRM 会话 401，有会话落入 SPA HTML）；`POST /api/kb/sync/reset` 404；`POST /api/kb/sync/authorize` 无会话 401。
+- 生产数据完好：**6042 客户 / 7717 配镜单 / 0 会员 / mergeLogs 0**；`/api/stats` totalCustomers 6042、月金额 279、月单量 10、followupsDue 6620（随日期自然变化）；`/api/backup` 有效 JSON 且**不含 `knowledgeSync` 字段**（生产未写入）。
+- 浏览器线上实测（`#/knowledge`）：标题「鞍山博爱眼科医院配镜中心」，显示「尚未授权 / 只读订阅源 / 0.9.4+/0.9.5 / 共 70 篇候选文档 · 约 1,886,056 字」、7 个板块勾选、5 步指引、7 条示例问题；未授权态不显示地址与请求头值；无新增控制台报错。
+
+**收尾**：临时 cronjob id=15 已删除（1Panel 仅剩每日备份 id=2）；服务器 `/tmp` 临时包与 db 备份已清理，仅保留 `app.bak-20261221-005054`；本机 3193/18577/18999 测试服务与临时脚本已清理。**生产未生成知识库令牌，也未触发知识库同步** —— 需店主登录 CRM → 知识库同步 → 生成授权令牌后，按页面 5 步把「只读订阅源地址」和「授权请求头值」填入方圆知识库的 RSS/Atom 数据源。
+
+---
+
 ## 〇六、v1.6.4 重复客户合并 + 配镜表单重排 + 建议项高亮（2026-12-19 17:25 北京时间）
 
 **代码**：GitHub commit `24e4069`（功能）+ `f23265a`（年龄缺失误判修复）+ `ae2b47a`（登录失效重登后补拉门店设置）。三次构建均已上线，最终 health 返回 `1.6.4`。
