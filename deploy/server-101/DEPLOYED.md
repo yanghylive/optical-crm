@@ -46,7 +46,26 @@
 - 生产数据完好：**6042 客户 / 7717 配镜单 / 0 会员 / mergeLogs 0**；`/api/stats` totalCustomers 6042、月金额 279、月单量 10、followupsDue 6620（随日期自然变化）；`/api/backup` 有效 JSON 且**不含 `knowledgeSync` 字段**（生产未写入）。
 - 浏览器线上实测（`#/knowledge`）：标题「鞍山博爱眼科医院配镜中心」，显示「尚未授权 / 只读订阅源 / 0.9.4+/0.9.5 / 共 70 篇候选文档 · 约 1,886,056 字」、7 个板块勾选、5 步指引、7 条示例问题；未授权态不显示地址与请求头值；无新增控制台报错。
 
-**收尾**：临时 cronjob id=15 已删除（1Panel 仅剩每日备份 id=2）；服务器 `/tmp` 临时包与 db 备份已清理，仅保留 `app.bak-20261221-005054`；本机 3193/18577/18999 测试服务与临时脚本已清理。**生产未生成知识库令牌，也未触发知识库同步** —— 需店主登录 CRM → 知识库同步 → 生成授权令牌后，按页面 5 步把「只读订阅源地址」和「授权请求头值」填入方圆知识库的 RSS/Atom 数据源。
+**收尾**：临时 cronjob id=15 已删除（1Panel 仅剩每日备份 id=2）；服务器 `/tmp` 临时包与 db 备份已清理，仅保留 `app.bak-20261221-005054`；本机 3193/18577/18999 测试服务与临时脚本已清理。部署当时生产未生成知识库令牌、也未触发知识库同步；后续实际授权与首次同步验收见下。
+
+**实际授权与首次同步验收（2026-12-21 10:45–13:07 北京时间，真实生产 + 本机真实方圆知识库）**：
+
+- **CRM 生产授权**：10:45:19（北京时间，`createdAt=2026-12-21T02:45:19Z`）通过 `POST /api/kb/sync/authorize` 写入 `db.knowledgeSync`（只读令牌尾号 `2aqb…-_hU`，明文不写入文档）。`GET /api/kb/sync/config`：`enabled=true, hasToken=true, docCount=70, totalChars=1,886,056`，7 个板块全开、`includePhone=false`。携带令牌请求公网 `GET https://optical.opensource.kaypal.cn/api/kb/feed`：**200** `application/rss+xml; charset=utf-8`、70 个 `<item>` / 70 个唯一 `crm:` guid、1,904,847 字符（3,746,442 字节 UTF-8），响应头 `Cache-Control: no-store`、`X-Robots-Tag: noindex, nofollow`。
+- **专用知识库与 RSS 数据源（均通过 WeKnora 原生 API 创建，未改平台/壳/知识库/WeKnora 源码）**：
+  - 新建知识库「配镜 CRM 数据」：`cf21c512-3487-49fb-a750-7492d478cb61`（tenant 2，向量模型 `kaypal-builtin-embedding`、对话模型 `kaypal-builtin-chat`）；未向既有知识库混入 CRM 文档。
+  - 新建数据源「配镜 CRM 数据（只读同步）」：`92b00e17-d253-483b-a170-7aeefa191838`，`type=rss`、`feed_urls=https://optical.opensource.kaypal.cn/api/kb/feed`、请求头令牌加密保存（`enc:v1:`，已配置）、`sync_schedule=0 0 */6 * * *`（每 6 小时）、`sync_mode=incremental`、`conflict_strategy=overwrite`、`sync_deletions=false`、`status=active`。
+- **首次手动同步（数据源层成功）**：同步日志 `c4e587f6-db92-44a0-b4ab-2faa45033cb8`，03:15:54Z–03:16:36Z（UTC），`status=success`，`result={total:70,created:70,updated:0,deleted:0,skipped:0,failed:0}`；70 篇文档全部入库（`channel=rss`），外部 ID 70 个唯一。
+- **首次批量解析遇到上游 embedding 429 → 串行逐篇修复（未改平台配置/源码）**：首次同步后 5 篇小/分析文档解析成功（其中 4 篇摘要失败），65 篇在 embedding 阶段失败（`error_code=EMBEDDING_RATE_LIMIT`；上游模型网关返回 `429 Too Many Requests` / `RATE_LIMITED`，失败后 chunks 已清理、文档 `parse_status=failed/enable_status=disabled`）。改用**逐篇串行**触发 WeKnora 原生 `POST /api/v1/knowledge/:id/reparse`：先验证 2 篇（5,129B 分析文档 03:27:25Z 触发→03:27:45Z 完成；58,565B 明细分片 03:28:03Z→03:28:41Z 完成），再按文件大小升序处理其余 63 篇（03:29:11Z–04:56:28Z，87.3 分钟；单篇完成后冷却 3s，失败按 20s×次数或 429 时 45s×次数退避、最多 4 次；上游限流时 WeKnora 内部重试使单篇耗时 12.6–209.9s）。最终 **65/65 补解析成功，无重复文档**。
+- **摘要补修**：解析全部完成后 13 篇 `summary_status=failed`（`SUMMARY_FAILED`，摘要模型返回空输出；不影响解析/检索），按原生 `POST /api/v1/knowledge/:id/regenerate-summary` 逐篇串行重试（04:56:38Z–05:05:17Z，8.7 分钟），13/13 转 `completed`。
+- **最终入库核验（05:05Z）**：新库 **70 篇**全部 `channel=rss`、`parse_status=completed`、`enable_status=enabled`、`summary_status=completed`、`error_message` 空；外部 ID 与 `guid` 各 70 个唯一；文档文件大小合计 3,488,205 字节；**4,317 个 chunks 全部 enabled 且覆盖 70/70 篇**（6 篇分析文档 44 块 + 64 篇明细 4,273 块，明细单篇 50–95 块）。API `GET /knowledge-bases/{id}/knowledge?page=1&page_size=100` 返回 70 条；`GET /chunks/{knowledge_id}`（示例分片 64_64）返回 total=65。
+- **定时增量同步实测**：04:00:00Z（12:00 北京时间）调度自动执行（同步日志 `f68b2044-f3c6-4450-a079-f3b47bbe7f66`），`status=success`，`result={total:0,created:0,updated:0,deleted:0,skipped:0,failed:0}`，1.5s 完成，无重复文档；数据源 `last_sync_at=2026-12-21T04:00:01Z`。
+- **AI 对话分析验证（真实知识库运行时，WeKnora 原生 SSE `POST /api/v1/knowledge-chat/:session_id`）**：新建会话 `7a017961-4a55-44c1-a01e-11c3bf37f21e`（「配镜 CRM 数据分析验证 2026-12-21」），`agent_enabled=false`、`knowledge_base_ids=[新库]`、`channel=web`、`disable_title=true`；3 问均返回 `references → answer → complete` 事件流，引用文档均为 `channel=rss`（每问 25–30 条引用），答案与源文档逐项一致：
+  1. 「客户总数、配镜单总数、累计消费金额、复购客户占比」→ **6042 位客户 / 7717 单 / ¥7,287,229.9 / 复购 1222 位、20.2%**（引用《CRM经营总览与数据口径.md》《CRM客户画像·来源·复购与重点名单.md》等，16.2s）。
+  2. 「2026 年单量与金额最高月份及全年合计」→ **2026-08 最高：597 单、¥642,727；2026 年合计 3,308 单、¥3,405,093**（引用《CRM月度经营趋势.md》等，21.3s）。
+  3. 「配镜金额最高医生 + 客户来源人数最多渠道」→ **张杰 1,707 单、¥1,866,381、单均 ¥1,093.37；会员渠道 2,652 位**（引用《CRM医生·销售·制作绩效.md》《CRM客户画像·来源·复购与重点名单.md》等，19.0s）。
+  - 会话与 6 条消息已持久化在知识库 DB；AI 回答只读引用，未回写 CRM。
+- **业务数据与既有知识库核对**：CRM `/api/health`=`1.7.0`；`/api/stats` totalCustomers=6042；`/api/backup` customers=6042 / prescriptions=7717 / members=0 / mergeLogs=0（与同步前一致，全流程未写入业务数据）；原有四个库文档数未变：演示·产品资料库 13、万象市集 7、开发报告 0、`__chat_history__` 1。
+- **收尾清理**：旧可行性源码/构建缓存 `D:\Temp\weknora-v091-feasibility`（约 55.8 GB、359,334 个文件）与旧测试运行时 `D:\Temp\e1-reg-r1-20261219`（约 2.7 GB、13,275 个文件）已删除；`%LOCALAPPDATA%\Temp\opencode` 下的验证脚本、提取文件与含令牌的 `crm_kb_auth.json` 已清空；旧测试进程已停止（此前已清理 3193/18577/18999/18701/18998/19333/50051 等测试端口）。真实知识库运行时（`weknora.exe`/`qdrant.exe`/`docreader`，`127.0.0.1:8477/health={"status":"ok"}`）保持运行未停止。
 
 ---
 
