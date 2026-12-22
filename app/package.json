@@ -1,13 +1,16 @@
 {
   "name": "optical-crm",
-  "version": "1.0.0",
+  "version": "1.8.0",
   "private": true,
-  "description": "眼镜店配镜记录 CRM（轻量版）— 客户/配镜记录/会员/营销活动/回访提醒",
+  "description": "眼镜店配镜记录 CRM（轻量版）— 客户/配镜记录/会员/营销活动/回访提醒；1.8 起支持企业版云应用多租户模式",
   "license": "MIT",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
+    "test": "node --test test/phase0-units.test.js && node --test --test-force-exit test/phase0-server.test.js",
+    "test:units": "node --test test/phase0-units.test.js",
+    "test:integration": "node --test --test-force-exit test/phase0-server.test.js",
     "audit": "npm audit --omit=dev"
   },
   "dependencies": {

@@ -1,0 +1,13 @@
+{
+  "appId": "cn.kaypal.original.optical",
+  "appVersion": "0.2.0",
+  "manifestDigest": "1f9d14f02e086a72f13d6f3d324b598bccab06d52c7b7d10331c32c03609f8c6",
+  "artifactDigest": "32a0db8870bbb2ad31782f254e893f109676b6a4285e2e61c98123a493b4d098",
+  "artifactPath": "/artifact/cn.kaypal.original.optical-0.2.0.bin",
+  "sbomPath": "/sbom/cn.kaypal.original.optical-0.2.0.cdx.json",
+  "sbomDigest": "71a64cdb3b601bcae63cac6832df6be651c25f35939da2a97201a7f968170288",
+  "supportedPlatforms": [
+    "win32-x64"
+  ],
+  "minShellVersion": "1.2.10"
+}

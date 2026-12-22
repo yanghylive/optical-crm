@@ -6,15 +6,25 @@ const crypto = require('crypto');
 const multer = require('multer');
 const ExcelJS = require('exceljs');
 const compression = require('compression');
+const { TenantStore } = require('./lib/tenant-store');
+const kaypalAuth = require('./lib/kaypal-auth');
+const crmSessionLib = require('./lib/crm-session');
+const roles = require('./lib/roles');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const DATA_DIR = path.join(__dirname, 'data');
-const DB_FILE = path.join(DATA_DIR, 'db.json');
+const APP_VERSION = '1.8.0';
+/* DEPLOY_MODE=cloud（万象市集云应用，Kaypal 登录 + 多租户）| standalone（默认，原单店密码模式不变） */
+const DEPLOY_MODE = String(process.env.DEPLOY_MODE || 'standalone').trim().toLowerCase() === 'cloud' ? 'cloud' : 'standalone';
+const KAYPAL_CONFIG = kaypalAuth.parseConfig(process.env);
+const LEGACY_TENANT_ID = process.env.CRM_LEGACY_TENANT_ID || 'legacy';
+const DATA_DIR = process.env.CRM_DATA_DIR ? path.resolve(process.env.CRM_DATA_DIR) : path.join(__dirname, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json'); // 仅 standalone legacy 数据文件；多租户路径由 tenantStore 管理
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 app.use(compression()); // gzip 压缩响应，显著降低传输体积（app.js/JSON）
 app.use(express.json({ limit: '5mb' }));
+app.use((req, res, next) => { res.set('Referrer-Policy', 'no-referrer'); next(); });
 app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); }); // 接口数据不缓存，避免拿到旧数据
 app.use(express.static(path.join(__dirname, 'public'), { maxAge: '5m', etag: true }));
 
@@ -193,24 +203,6 @@ function seedDB() {
   return { settings: DEFAULT_SETTINGS, customers, prescriptions, staff, members, memberCards, memberTxns, coupons, couponGrants, activities, createdAt: new Date().toISOString() };
 }
 
-function loadDB() {
-  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (!fs.existsSync(DB_FILE)) {
-    const db = freshDB();
-    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
-    return db;
-  }
-  try {
-    return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-  } catch (e) {
-    console.error('db.json 解析失败，已备份并重建', e);
-    fs.copyFileSync(DB_FILE, DB_FILE + '.broken-' + Date.now());
-    const db = freshDB();
-    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
-    return db;
-  }
-}
-
 /* 全新部署默认空库；只有显式 SEED_DEMO=1 才灌演示数据，避免生产环境凭空出现假客户 */
 function emptyDB() {
   return {
@@ -226,18 +218,36 @@ function freshDB() {
   return emptyDB();
 }
 
-let db = loadDB();
-let saveTimer = null;
-let _cacheEpoch = 0; // 任何写操作递增，使派生计算缓存（随访建议/生命周期）失效
+/* 数据形状归一：每个租户首次加载时执行（不依赖模块顶层的全局初始化） */
+function ensureDbShape(d) {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) d = emptyDB();
+  if (!d.settings || typeof d.settings !== 'object' || Array.isArray(d.settings)) d.settings = JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
+  for (const key of ['customers', 'prescriptions', 'staff', 'members', 'memberCards', 'memberTxns', 'coupons', 'couponGrants', 'activities', 'followUps', 'refractiveRecords', 'families', 'referralRewards', 'mergeLogs', 'tenantUsers']) {
+    if (!Array.isArray(d[key])) d[key] = [];
+  }
+  if (!Array.isArray(d.settings.memberLevels)) d.settings.memberLevels = JSON.parse(JSON.stringify(DEFAULT_MEMBER_LEVELS));
+  if (d.settings.pointsPerYuan == null) d.settings.pointsPerYuan = 1;
+  if (d.settings.pointsPerRecharge == null) d.settings.pointsPerRecharge = 1;
+  return d;
+}
+
+const tenantStore = new TenantStore({
+  dataDir: DATA_DIR,
+  mode: DEPLOY_MODE,
+  legacyTenantId: LEGACY_TENANT_ID,
+  createEmptyDb: () => freshDB(),
+  normalizeDb: (d) => ensureDbShape(d),
+});
+
+/* 所有既有 `db.xxx` 访问都经代理落到当前请求的租户数据（standalone 默认 legacy = data/db.json） */
+const db = tenantStore.createDbProxy();
+let _cacheEpoch = 0; // 任何写操作递增，使派生计算缓存（随访建议/生命周期）失效；缓存键含 tenantId 防串租户
+function cacheKeySuffix(suffix) { return String(tenantStore.currentTenantId() || '') + '|' + _cacheEpoch + '|' + suffix; }
 function saveDB() {
+  const tenantId = tenantStore.currentTenantId();
+  if (!tenantId) throw new Error('TENANT_CONTEXT_REQUIRED');
   _cacheEpoch++;
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    // 原子写：先写临时文件再 rename，避免掉电/崩溃时把 db.json 写成半截
-    const tmp = DB_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
-    fs.renameSync(tmp, DB_FILE);
-  }, 50);
+  tenantStore.saveTenant(tenantId);
 }
 
 function customerById(id) { return db.customers.find((c) => c.id === id); }
@@ -312,19 +322,119 @@ function stats() {
 
 /* ---------------- 鉴权 ---------------- */
 function sha256(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
-if (!Array.isArray(db.followUps)) db.followUps = [];
-if (!Array.isArray(db.refractiveRecords)) db.refractiveRecords = [];
-if (!Array.isArray(db.families)) db.families = [];
-if (!Array.isArray(db.referralRewards)) db.referralRewards = [];
-if (!Array.isArray(db.mergeLogs)) db.mergeLogs = [];
-if (!db.settings.auth) { db.settings.auth = { passwordHash: sha256('admin123'), mustChange: true }; saveDB(); }
+if (DEPLOY_MODE === 'standalone') {
+  // legacy 单店模式：首次启动仍初始化默认密码哈希（与旧版行为一致）；cloud 模式不创建 legacy 库
+  const legacyDb = tenantStore.currentDb();
+  if (!legacyDb.settings.auth) { legacyDb.settings.auth = { passwordHash: sha256('admin123'), mustChange: true }; saveDB(); }
+}
 
-const sessions = new Map();
+const sessions = new Map(); // standalone Bearer 令牌（兼容既有 API 客户端；浏览器已改用 Cookie 会话）
 const SESSION_TTL = 7 * 24 * 3600 * 1000;
+const crmSessions = new crmSessionLib.CrmSessionStore();
 function newToken() { const t = crypto.randomBytes(24).toString('hex'); sessions.set(t, { exp: Date.now() + SESSION_TTL }); return t; }
-function getToken(req) { const h = req.headers.authorization || ''; if (h.startsWith('Bearer ')) return h.slice(7); return req.query.token || ''; }
+function getToken(req) { const h = req.headers.authorization || ''; if (h.startsWith('Bearer ')) return h.slice(7); return ''; }
 function authed(req) { const t = getToken(req); const s = sessions.get(t); if (s && s.exp > Date.now()) return true; if (t) sessions.delete(t); return false; }
 function publicSettings() { const { auth, ...rest } = db.settings; return { ...rest, mustChangePassword: !!(auth && auth.mustChange) }; }
+function isHttpsRequest(req) {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (proto === 'https') return true;
+  return /^https:\/\//i.test(KAYPAL_CONFIG.publicBaseUrl || '');
+}
+function setSessionCookie(res, value, req, maxAge) {
+  res.setHeader('Set-Cookie', crmSessionLib.cookieHeader(value, { secure: isHttpsRequest(req), maxAge }));
+}
+function clearSessionCookie(res, req) {
+  res.setHeader('Set-Cookie', crmSessionLib.clearCookieHeader({ secure: isHttpsRequest(req) }));
+}
+function requireCrmPermission(action) {
+  return (req, res, next) => {
+    const ctx = req.crmContext;
+    if (!ctx || !ctx.crmRole || !roles.can(ctx.crmRole, action)) {
+      return res.status(403).json({ error: '当前账号没有执行此操作的权限', code: 'FORBIDDEN_ROLE' });
+    }
+    next();
+  };
+}
+function standaloneContext() {
+  return { tenantId: LEGACY_TENANT_ID, userId: 'local-admin', principal: null, crmRole: 'owner', user: null, mode: 'standalone' };
+}
+function standaloneAuth(req, res, next) {
+  if (authed(req)) {
+    req.crmContext = standaloneContext();
+    return tenantStore.runWithTenant(LEGACY_TENANT_ID, () => next());
+  }
+  const cookies = crmSessionLib.parseCookies(req.headers.cookie);
+  const session = crmSessions.get(cookies[crmSessionLib.COOKIE_NAME]);
+  if (session && session.tenantId === LEGACY_TENANT_ID) {
+    req.crmContext = standaloneContext();
+    return tenantStore.runWithTenant(LEGACY_TENANT_ID, () => next());
+  }
+  return res.status(401).json({ error: '未登录', mode: 'standalone' });
+}
+function denyCloudSession(res, req, code, status) {
+  clearSessionCookie(res, req);
+  return res.status(status || 401).json({ error: '请从万象市集重新打开眼镜店 CRM', code: code || 'AUTH_REQUIRED', mode: 'cloud' });
+}
+async function cloudAuth(req, res, next) {
+  // Cookie 会话的非只读请求必须同源（Origin 优先，其次 Referer；都缺省则拒绝）。
+  if (crmSessionLib.isStateChangingMethod(req.method) && !crmSessionLib.sameOriginOk(req, KAYPAL_CONFIG.publicBaseUrl)) {
+    return res.status(403).json({ error: '跨站请求被拒绝', code: 'CSRF_ORIGIN_MISMATCH', mode: 'cloud' });
+  }
+  const cookies = crmSessionLib.parseCookies(req.headers.cookie);
+  const sid = cookies[crmSessionLib.COOKIE_NAME];
+  const session = crmSessions.get(sid);
+  if (!session) return denyCloudSession(res, req, 'AUTH_REQUIRED', 401);
+  try {
+    let principalRes = await kaypalAuth.fetchPrincipal(KAYPAL_CONFIG, session.appSession.accessToken);
+    const needRefresh = kaypalAuth.shouldRefresh(session.appSession);
+    const tryRefresh = (principalRes.ok ? false : principalRes.code === 'AUTH_REQUIRED') || needRefresh;
+    if (tryRefresh && !(principalRes.code === 'MEMBERSHIP_REVOKED' || principalRes.code === 'ENTITLEMENT_DENIED')) {
+      const refreshed = await kaypalAuth.refreshAppSession(KAYPAL_CONFIG, session.appSession);
+      if (refreshed.ok) {
+        session.appSession = refreshed.session;
+        principalRes = await kaypalAuth.fetchPrincipal(KAYPAL_CONFIG, session.appSession.accessToken);
+      } else if (['AUTH_REQUIRED', 'MEMBERSHIP_REVOKED', 'ENTITLEMENT_DENIED', 'KAYPAL_SESSION_BINDING_MISMATCH'].includes(refreshed.code)) {
+        principalRes = { ok: false, code: refreshed.code, status: refreshed.status };
+      }
+      // 其他上游错误（如瞬时 503）：若原 principal 仍有效则继续本次请求，不销毁会话
+    }
+    if (!principalRes.ok) {
+      crmSessions.destroy(session.id);
+      const status = [0, 429, 502, 503].includes(principalRes.status) ? 503 : 401;
+      return denyCloudSession(res, req, principalRes.code, status);
+    }
+    const p = principalRes.principal;
+    if (p.userId !== session.userId || p.tenantId !== session.tenantId || p.appId !== KAYPAL_CONFIG.appId) {
+      crmSessions.destroy(session.id);
+      return denyCloudSession(res, req, 'SESSION_SUBJECT_MISMATCH', 401);
+    }
+    tenantStore.registerTenant(p.tenantId, null);
+    tenantStore.runWithTenant(p.tenantId, () => {
+      const dbc = tenantStore.currentDb();
+      const resolved = roles.resolveCrmRole(dbc, p);
+      if (!resolved.role) {
+        crmSessions.destroy(session.id);
+        return denyCloudSession(res, req, 'CRM_ACCOUNT_DISABLED', 403);
+      }
+      if (resolved.changed) saveDB();
+      session.principal = p;
+      session.crmRole = resolved.role;
+      session.lastSeenAt = Date.now();
+      req.crmContext = { tenantId: p.tenantId, userId: p.userId, principal: p, crmRole: resolved.role, user: resolved.user, mode: 'cloud' };
+      if (crmSessionLib.isStateChangingMethod(req.method)) {
+        res.on('finish', () => {
+          tenantStore.appendAudit(p.tenantId, { userId: p.userId, method: req.method, path: req.path, status: res.statusCode });
+        });
+      }
+      next();
+    });
+  } catch (error) {
+    console.error('[cloud-auth] 会话复核失败', error && error.code ? error.code : 'internal');
+    crmSessions.destroy(session.id);
+    return denyCloudSession(res, req, 'AUTH_UNAVAILABLE', 503);
+  }
+}
 
 function lanUrls() {
   const urls = [];
@@ -339,24 +449,95 @@ function lanUrls() {
 }
 
 /* 健康检查：不返回任何业务数据，供 Docker / 负载均衡探活 */
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: '1.7.0', time: new Date().toISOString() }));
+app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: APP_VERSION, mode: DEPLOY_MODE, time: new Date().toISOString() }));
+
+/* 云应用入口：一次性 launch_code 换 app_session → 复核 principal → 建立 HttpOnly 会话 Cookie → 302 去参数 */
+function launchErrorPage(message) {
+  const text = String(message || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>眼镜店 CRM · 无法打开</title><style>body{margin:0;background:#f6f6f9;color:#171a2b;font:16px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}main{max-width:560px;margin:12vh auto;padding:32px;background:#fff;border:1px solid #dedfe7;border-radius:12px}h1{font-size:24px;margin:0 0 12px}p{color:#50556b;margin:0}</style><main><h1>无法打开眼镜店 CRM</h1><p>${text}</p></main></html>`;
+}
+app.get('/api/kaypal/launch', async (req, res) => {
+  if (DEPLOY_MODE !== 'cloud') return res.status(404).type('text/plain').send('Not Found');
+  res.set('Cache-Control', 'no-store');
+  const fail = (status, message) => res.status(status).type('html').send(launchErrorPage(message));
+  const code = typeof req.query.launch_code === 'string' ? req.query.launch_code.trim() : '';
+  const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+  if (!code || code.length > 512 || !clientId || clientId !== KAYPAL_CONFIG.appId) {
+    return fail(400, '启动参数无效或已过期，请在万象市集中选择组织后重新打开眼镜店 CRM。');
+  }
+  // 同一浏览器已有旧会话先作废；无论成功失败都不把 launch_code 留在最终地址栏
+  const oldCookies = crmSessionLib.parseCookies(req.headers.cookie);
+  if (oldCookies[crmSessionLib.COOKIE_NAME]) crmSessions.destroy(oldCookies[crmSessionLib.COOKIE_NAME]);
+  try {
+    const exchanged = await kaypalAuth.exchangeLaunchCode(KAYPAL_CONFIG, code);
+    if (!exchanged.ok) return fail(401, '请在万象市集中选择组织后重新打开眼镜店 CRM。');
+    const principalRes = await kaypalAuth.fetchPrincipal(KAYPAL_CONFIG, exchanged.session.accessToken);
+    if (!principalRes.ok) return fail(403, '当前组织暂无法访问眼镜店 CRM，请联系门店管理员确认成员资格与订阅权益。');
+    const p = principalRes.principal;
+    if (p.userId !== exchanged.session.userId || p.tenantId !== exchanged.session.tenantId ||
+        p.instanceId !== exchanged.session.instanceId) {
+      return fail(403, '会话主体校验失败，请重新打开眼镜店 CRM。');
+    }
+    tenantStore.registerTenant(p.tenantId, null);
+    const crmRole = tenantStore.runWithTenant(p.tenantId, () => {
+      const dbc = tenantStore.currentDb();
+      const resolved = roles.resolveCrmRole(dbc, p);
+      if (!resolved.role) return null;
+      if (resolved.changed) saveDB();
+      return resolved.role;
+    });
+    if (!crmRole) return fail(403, '该账号在 CRM 中已停用，请联系门店管理员。');
+    const session = crmSessions.create({
+      tenantId: p.tenantId, userId: p.userId, appSession: exchanged.session, principal: p, crmRole,
+    });
+    setSessionCookie(res, session.id, req);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.redirect(302, '/');
+  } catch (error) {
+    console.error('[kaypal-launch] 打开失败', error && error.code ? error.code : 'internal');
+    return fail(500, '暂时无法打开眼镜店 CRM，请稍后重试。');
+  }
+});
 
 app.post('/api/login', (req, res) => {
+  if (DEPLOY_MODE === 'cloud') {
+    return res.status(410).json({ error: '请从万象市集打开眼镜店 CRM', code: 'LOCAL_PASSWORD_DISABLED', mode: 'cloud' });
+  }
   const { password } = req.body || {};
   if (!password) return res.status(400).json({ error: '请输入密码' });
   if (sha256(password) !== db.settings.auth.passwordHash) return res.status(401).json({ error: '密码错误' });
-  res.json({ token: newToken(), mustChange: !!db.settings.auth.mustChange });
+  const session = crmSessions.create({
+    tenantId: LEGACY_TENANT_ID, userId: 'local-admin', appSession: null,
+    principal: { userId: 'local-admin', tenantId: LEGACY_TENANT_ID, role: 'owner', displayName: '门店管理员' }, crmRole: 'owner',
+  });
+  setSessionCookie(res, session.id, req);
+  res.json({ token: newToken(), mustChange: !!db.settings.auth.mustChange, mode: 'standalone' });
+});
+
+/* 退出登录：销毁本地会话并清 Cookie（无需有效会话，幂等） */
+app.post('/api/logout', (req, res) => {
+  if (DEPLOY_MODE === 'cloud' && !crmSessionLib.sameOriginOk(req, KAYPAL_CONFIG.publicBaseUrl)) {
+    return res.status(403).json({ error: '跨站请求被拒绝', code: 'CSRF_ORIGIN_MISMATCH', mode: 'cloud' });
+  }
+  sessions.delete(getToken(req));
+  const cookies = crmSessionLib.parseCookies(req.headers.cookie);
+  const sid = cookies[crmSessionLib.COOKIE_NAME];
+  if (sid) crmSessions.destroy(sid);
+  clearSessionCookie(res, req);
+  res.json({ ok: true });
 });
 
 app.use('/api', (req, res, next) => {
-  if (req.path === '/login') return next();
-  if (req.path === '/kb/feed') return next(); // 知识库同步：只读订阅源用独立 Authorization: Bearer 令牌鉴权
-  if (!authed(req)) return res.status(401).json({ error: '未登录' });
-  next();
+  if (req.path === '/login') return next(); // login 路由自身按 DEPLOY_MODE 拒绝/处理
+  if (req.path === '/kb/feed') return next(); // 知识库同步：只读订阅源用独立 Authorization: Bearer 令牌鉴权（按令牌解析租户）
+  if (DEPLOY_MODE === 'cloud') return cloudAuth(req, res, next);
+  return standaloneAuth(req, res, next);
 });
 
-app.post('/api/logout', (req, res) => { sessions.delete(getToken(req)); res.json({ ok: true }); });
 app.post('/api/changePassword', (req, res) => {
+  if (DEPLOY_MODE === 'cloud') {
+    return res.status(410).json({ error: '云模式由 Kaypal 管理登录，不支持门店密码', code: 'LOCAL_PASSWORD_DISABLED', mode: 'cloud' });
+  }
   const { oldPassword, newPassword } = req.body || {};
   if (sha256(oldPassword || '') !== db.settings.auth.passwordHash) return res.status(400).json({ error: '原密码错误' });
   if (!newPassword || String(newPassword).length < 6) return res.status(400).json({ error: '新密码至少 6 位' });
@@ -871,6 +1052,7 @@ function kbConfigPayload(req) {
   const s = kbState();
   const docs = kbBuildDocs(s.options);
   const base = kbBaseUrl(req);
+  const canSeeFullToken = !!(req.crmContext && req.crmContext.crmRole === 'owner');
   const groups = {};
   for (const d of docs) {
     const g = groups[d.group] || (groups[d.group] = { docCount: 0, chars: 0 });
@@ -883,7 +1065,7 @@ function kbConfigPayload(req) {
     tokenMasked: s.token ? `${s.token.slice(0, 4)}…${s.token.slice(-4)}` : '',
     feedUrl: s.token && s.enabled ? `${base}/api/kb/feed` : '',
     authHeaderName: s.token ? 'Authorization' : '',
-    authHeaderValue: s.token ? `Bearer ${s.token}` : '',
+    authHeaderValue: canSeeFullToken && s.token ? `Bearer ${s.token}` : '',
     baseUrl: base,
     options: { ...s.options },
     groups,
@@ -914,7 +1096,7 @@ function kbConfigPayload(req) {
 
 /* 知识库同步管理接口（需 CRM 登录） */
 app.get('/api/kb/sync/config', (req, res) => res.json(kbConfigPayload(req)));
-app.post('/api/kb/sync/config', (req, res) => {
+app.post('/api/kb/sync/config', requireCrmPermission('kb.manage'), (req, res) => {
   try {
     const b = req.body || {};
     const src = (b.options && typeof b.options === 'object') ? b.options : b;
@@ -940,7 +1122,7 @@ app.post('/api/kb/sync/config', (req, res) => {
     res.status(500).json({ error: '保存知识库同步设置失败：' + e.message });
   }
 });
-app.post('/api/kb/sync/authorize', (req, res) => {
+app.post('/api/kb/sync/authorize', requireCrmPermission('kb.manage'), (req, res) => {
   try {
     const b = req.body || {};
     const s = kbState();
@@ -964,7 +1146,7 @@ app.post('/api/kb/sync/authorize', (req, res) => {
     res.status(500).json({ error: '生成知识库授权地址失败：' + e.message });
   }
 });
-app.post('/api/kb/sync/disable', (req, res) => {
+app.post('/api/kb/sync/disable', requireCrmPermission('kb.manage'), (req, res) => {
   try {
     const s = kbState();
     s.enabled = false;
@@ -979,39 +1161,49 @@ app.post('/api/kb/sync/disable', (req, res) => {
    订阅地址固定为 /api/kb/feed，令牌放在请求头中：轮换令牌时知识库只需更新请求头，
    订阅地址不变，WeKnora 的 external_id 保持稳定，文档可原地更新。 */
 app.get('/api/kb/feed', (req, res) => {
-  const s = kbState();
-  if (!s.enabled || !s.token) return kbFeedError(res, 403, 'knowledge sync is disabled');
+  // 令牌 → 唯一租户（遍历全部已登记租户做常量时间比较；停用/未知一律不命中，不泄露令牌是否存在）
   const presented = kbHeaderToken(req);
-  if (!presented || !kbTokenMatch(presented, s.token)) {
+  const tenantId = tenantStore.findTenantByKbToken(presented, kbTokenMatch);
+  if (!tenantId) {
+    if (DEPLOY_MODE === 'standalone') {
+      const s = kbState();
+      if (!s.enabled || !s.token) return kbFeedError(res, 403, 'knowledge sync is disabled');
+    }
     res.set('WWW-Authenticate', 'Bearer realm="crm-knowledge"');
     return kbFeedError(res, 401, 'unauthorized');
   }
-  try {
-    const docs = kbBuildDocs(s.options);
-    kbStampDocVersions(docs, s);
-    s.lastFeedAt = new Date().toISOString();
-    s.feedCount = (s.feedCount || 0) + 1;
-    saveDB();
-    const base = kbBaseUrl(req);
-    const shop = (db.settings && db.settings.shopName) || '门店';
-    const items = docs.map((d) => {
-      const v = s.docVersions[d.key] || { updatedAt: new Date().toISOString() };
-      const html = kbRenderFeedContentHtml(d).replace(/]]>/g, ']]]]><![CDATA[>');
-      return [
-        '<item>',
-        `<title>${kbEsc(d.title)}</title>`,
-        `<guid isPermaLink="false">${kbEsc('crm:' + d.key.replace(/^crm-/, ''))}</guid>`,
-        `<pubDate>${new Date(v.updatedAt).toUTCString()}</pubDate>`,
-        `<description>${kbEsc('配镜 CRM 同步文档：' + d.title)}</description>`,
-        `<content:encoded><![CDATA[${html}]]></content:encoded>`,
-        '</item>',
-      ].join('');
-    }).join('\n');
-    const lastMs = docs.reduce((max, d) => {
-      const t = Date.parse((s.docVersions[d.key] || {}).updatedAt || '');
-      return Number.isFinite(t) && t > max ? t : max;
-    }, 0);
-    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  tenantStore.runWithTenant(tenantId, () => {
+    try {
+      const s = kbState();
+      if (!s.enabled || !s.token || !kbTokenMatch(presented, s.token)) {
+        res.set('WWW-Authenticate', 'Bearer realm="crm-knowledge"');
+        return kbFeedError(res, 401, 'unauthorized');
+      }
+      const docs = kbBuildDocs(s.options);
+      kbStampDocVersions(docs, s);
+      s.lastFeedAt = new Date().toISOString();
+      s.feedCount = (s.feedCount || 0) + 1;
+      saveDB();
+      const base = kbBaseUrl(req);
+      const shop = (db.settings && db.settings.shopName) || '门店';
+      const items = docs.map((d) => {
+        const v = s.docVersions[d.key] || { updatedAt: new Date().toISOString() };
+        const html = kbRenderFeedContentHtml(d).replace(/]]>/g, ']]]]><![CDATA[>');
+        return [
+          '<item>',
+          `<title>${kbEsc(d.title)}</title>`,
+          `<guid isPermaLink="false">${kbEsc('crm:' + d.key.replace(/^crm-/, ''))}</guid>`,
+          `<pubDate>${new Date(v.updatedAt).toUTCString()}</pubDate>`,
+          `<description>${kbEsc('配镜 CRM 同步文档：' + d.title)}</description>`,
+          `<content:encoded><![CDATA[${html}]]></content:encoded>`,
+          '</item>',
+        ].join('');
+      }).join('\n');
+      const lastMs = docs.reduce((max, d) => {
+        const t = Date.parse((s.docVersions[d.key] || {}).updatedAt || '');
+        return Number.isFinite(t) && t > max ? t : max;
+      }, 0);
+      const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>
 <title>${kbEsc(shop + ' · CRM数据同步')}</title>
 <link>${kbEsc(base)}</link>
@@ -1020,15 +1212,16 @@ app.get('/api/kb/feed', (req, res) => {
 <lastBuildDate>${new Date(lastMs || Date.now()).toUTCString()}</lastBuildDate>
 ${items}
 </channel></rss>`;
-    res.set('Content-Type', 'application/rss+xml; charset=utf-8');
-    res.set('Cache-Control', 'no-store');
-    res.set('X-Robots-Tag', 'noindex, nofollow');
-    res.set('Referrer-Policy', 'no-referrer');
-    res.send(xml);
-  } catch (e) {
-    console.error('[kb-sync] feed failed', e);
-    kbFeedError(res, 500, 'feed generation failed');
-  }
+      res.set('Content-Type', 'application/rss+xml; charset=utf-8');
+      res.set('Cache-Control', 'no-store');
+      res.set('X-Robots-Tag', 'noindex, nofollow');
+      res.set('Referrer-Policy', 'no-referrer');
+      res.send(xml);
+    } catch (e) {
+      console.error('[kb-sync] feed failed', e);
+      kbFeedError(res, 500, 'feed generation failed');
+    }
+  });
 });
 
 /* ---------------- 回访提醒 ---------------- */
@@ -1088,11 +1281,9 @@ const DEFAULT_FOLLOWUP_TEMPLATES = [
     { label: '使用回访', days: 7, script: '您好，我是{shopName}。感谢惠顾，使用上有任何问题欢迎随时联系我们。' },
   ]},
 ];
-if (!Array.isArray(db.settings.followupTemplates)) db.settings.followupTemplates = JSON.parse(JSON.stringify(DEFAULT_FOLLOWUP_TEMPLATES));
-if (!db.settings.lifecycleThresholds) db.settings.lifecycleThresholds = { newDays: 90, lostDays: 365, loyalOrders: 4, loyalDays: 180, graceDays: 7 };
 let _tplCache = null, _tplKey = '';
 function followupTemplates() {
-  const key = JSON.stringify(db.settings.followupTemplates || null);
+  const key = String(tenantStore.currentTenantId() || '') + '|' + JSON.stringify(db.settings.followupTemplates || null);
   if (_tplCache && _tplKey === key) return _tplCache;
   const cfg = db.settings.followupTemplates || [];
   const result = DEFAULT_FOLLOWUP_TEMPLATES.map((def) => {
@@ -1135,7 +1326,7 @@ function expandDueStages(p, today, horizon) {
 let _suggCache = null, _suggKey = '';
 function followupSuggestions() {
   const today = todayISO();
-  const ck = _cacheEpoch + '|' + today;
+  const ck = cacheKeySuffix(today);
   if (_suggCache && _suggKey === ck) return _suggCache;
   const horizon = addDays(today, 7);
   const handled = new Set(db.followUps.filter((f) => f.status !== 'pending' && f.stageIndex != null).map((f) => f.customerId + '|' + (f.productType || '') + '|' + f.basedOn + '|' + f.stageIndex));
@@ -1241,7 +1432,7 @@ app.post('/api/followups', (req, res) => {
 });
 let _lcCache = null, _lcKey = '';
 app.get('/api/lifecycle-stats', (req, res) => {
-  const ck = _cacheEpoch + '|' + todayISO();
+  const ck = cacheKeySuffix(todayISO());
   if (_lcCache && _lcKey === ck) return res.json(_lcCache);
   const stages = lifecycleMap();
   const dist = {};
@@ -1331,7 +1522,7 @@ function rfmSegment(s) {
   return '一般';
 }
 app.get('/api/rfm-stats', (req, res) => {
-  const ck = _cacheEpoch + '|' + todayISO();
+  const ck = cacheKeySuffix(todayISO());
   if (_rfmCache && _rfmKey === ck) return res.json(_rfmCache);
   const byCust = groupPrescriptionsByCustomer();
   const today = todayISO();
@@ -1450,7 +1641,7 @@ app.delete('/api/referrals/reward/:id', (req, res) => {
 /* ---------------- P2-M8: LTV / 渠道看板 ---------------- */
 let _ltvCache = null, _ltvKey = '';
 app.get('/api/ltv-stats', (req, res) => {
-  const ck = _cacheEpoch + '|' + todayISO();
+  const ck = cacheKeySuffix(todayISO());
   if (_ltvCache && _ltvKey === ck) return res.json(_ltvCache);
   const byCust = groupPrescriptionsByCustomer();
   const ltvOf = (cid) => (byCust.get(cid) || []).reduce((s, p) => s + Number(p.amount || 0), 0);
@@ -1487,14 +1678,6 @@ app.get('/api/ltv-stats', (req, res) => {
 });
 
 /* ---------------- 会员管理 ---------------- */
-if (!Array.isArray(db.members)) db.members = [];
-if (!Array.isArray(db.memberCards)) db.memberCards = [];
-if (!Array.isArray(db.memberTxns)) db.memberTxns = [];
-if (!db.settings.memberLevels) db.settings.memberLevels = DEFAULT_MEMBER_LEVELS;
-if (db.settings.pointsPerYuan == null) db.settings.pointsPerYuan = 1;
-if (db.settings.pointsPerRecharge == null) db.settings.pointsPerRecharge = 1;
-saveDB();
-
 function round2(n) { return Math.round((Number(n) || 0) * 100) / 100; }
 function memberLevelsCfg() { return db.settings.memberLevels || DEFAULT_MEMBER_LEVELS; }
 function calcLevelBySpend(totalSpend) {
@@ -1648,7 +1831,7 @@ app.get('/api/members-report', (req, res) => {
   });
 });
 app.get('/api/member-levels', (req, res) => res.json(memberLevelsCfg()));
-app.put('/api/member-levels', (req, res) => {
+app.put('/api/member-levels', requireCrmPermission('manage.member_levels'), (req, res) => {
   const b = req.body || {};
   if (Array.isArray(b.levels) && b.levels.length) db.settings.memberLevels = b.levels;
   if (b.pointsPerYuan != null) db.settings.pointsPerYuan = Number(b.pointsPerYuan);
@@ -1659,11 +1842,6 @@ app.put('/api/member-levels', (req, res) => {
 /* ---------------- 营销活动 / 优惠券 ---------------- */
 const COUPON_TYPES = ['满减', '折扣', '现金'];
 const ACTIVITY_TYPES = ['充值赠送', '配镜满减', '双倍积分', '老带新'];
-if (!Array.isArray(db.coupons)) db.coupons = [];
-if (!Array.isArray(db.couponGrants)) db.couponGrants = [];
-if (!Array.isArray(db.activities)) db.activities = [];
-saveDB();
-
 function couponById(id) { return db.coupons.find((c) => c.id === id); }
 function activeActivities(type) {
   const t = todayISO();
@@ -1804,7 +1982,72 @@ app.get('/api/marketing/stats', (req, res) => {
 
 /* ---------------- API ---------------- */
 app.get('/api/bootstrap', (req, res) => {
-  res.json({ settings: publicSettings(), lanUrls: lanUrls(), stats: stats(), recent: db.prescriptions.slice().sort((a, b) => (b.date || '').localeCompare(a.date || '')).slice(0, 8).map(enrichPrescription) });
+  const ctx = req.crmContext || {};
+  const role = ctx.crmRole || (DEPLOY_MODE === 'cloud' ? null : 'owner');
+  const tenantRecord = ctx.tenantId ? tenantStore.getTenantRecord(ctx.tenantId) : null;
+  res.json({
+    settings: publicSettings(),
+    lanUrls: DEPLOY_MODE === 'cloud' ? [] : lanUrls(),
+    stats: stats(),
+    recent: db.prescriptions.slice().sort((a, b) => (b.date || '').localeCompare(a.date || '')).slice(0, 8).map(enrichPrescription),
+    context: {
+      mode: DEPLOY_MODE,
+      tenantId: ctx.tenantId || null,
+      shopName: (tenantRecord && tenantRecord.shopName) || '',
+      legacyBound: !!(tenantRecord && tenantRecord.legacyBound === true),
+      user: {
+        id: ctx.userId || null,
+        displayName: (ctx.user && ctx.user.displayName) || (DEPLOY_MODE === 'cloud' ? '' : '门店管理员'),
+        crmRole: role || '',
+        kaypalRole: (ctx.principal && ctx.principal.role) || (DEPLOY_MODE === 'cloud' ? '' : 'owner'),
+      },
+      permissions: {
+        manage: roles.can(role, 'manage.settings'),
+        staff: roles.can(role, 'manage.staff'),
+        bulk: roles.can(role, 'manage.bulk'),
+        clear: roles.can(role, 'manage.clear'),
+        kb: roles.can(role, 'kb.manage'),
+        backup: roles.can(role, 'data.backup'),
+      },
+    },
+  });
+});
+
+/* ---------------- 本租户员工与 CRM 角色（owner 调整业务角色） ---------------- */
+app.get('/api/tenant-users', requireCrmPermission('manage.staff'), (req, res) => {
+  if (!Array.isArray(db.tenantUsers)) db.tenantUsers = [];
+  res.json(db.tenantUsers.map((u) => ({
+    kaypalUserId: u.kaypalUserId, displayName: u.displayName || '', crmRole: u.crmRole || 'staff',
+    kaypalRole: u.kaypalRole || '', jobRole: u.jobRole || '', active: u.active !== false,
+    createdAt: u.createdAt || '', updatedAt: u.updatedAt || '', lastSeenAt: u.lastSeenAt || '',
+  })));
+});
+app.put('/api/tenant-users/:userId', requireCrmPermission('manage.staff'), (req, res) => {
+  const ctx = req.crmContext || {};
+  const actor = { user: ctx.user, role: ctx.crmRole };
+  const result = roles.updateTenantUserRole(db, actor, String(req.params.userId || ''), req.body || {});
+  if (!result.ok) {
+    const status = result.error === 'FORBIDDEN' ? 403 : result.error === 'NOT_FOUND' ? 404 : 400;
+    return res.status(status).json({ error: '无法修改该员工的角色', code: result.error });
+  }
+  saveDB();
+  res.json({ ok: true, user: { kaypalUserId: result.user.kaypalUserId, displayName: result.user.displayName || '', crmRole: result.user.crmRole, kaypalRole: result.user.kaypalRole || '', jobRole: result.user.jobRole || '', active: result.user.active !== false } });
+});
+
+/* ---------------- 阶段 2：博爱既有门店数据绑定（仅云模式 + 本租户 CRM owner） ---------------- */
+app.post('/api/tenant/bind', requireCrmPermission('manage.settings'), (req, res) => {
+  if (DEPLOY_MODE !== 'cloud') return res.status(404).json({ error: '仅云模式可用', code: 'NOT_CLOUD', mode: DEPLOY_MODE });
+  const ctx = req.crmContext || {};
+  if (ctx.crmRole !== 'owner') return res.status(403).json({ error: '仅店主可将门店既有数据绑定到当前组织', code: 'FORBIDDEN_ROLE' });
+  const code = typeof (req.body && req.body.code) === 'string' ? req.body.code.trim() : '';
+  if (!code) return res.status(400).json({ error: '请输入绑定码', code: 'INVALID_BIND_CODE' });
+  const result = tenantStore.bindLegacyData(ctx.tenantId, code);
+  if (!result.ok) {
+    const status = ['NO_PENDING_BINDING', 'LEGACY_DATA_NOT_FOUND'].includes(result.error) ? 404
+      : ['BIND_CODE_EXPIRED', 'ALREADY_BOUND', 'TENANT_ALREADY_HAS_DATA'].includes(result.error) ? 409 : 400;
+    return res.status(status).json({ error: '绑定失败，请核对绑定码与有效期', code: result.error });
+  }
+  res.json({ ok: true, tenantId: result.tenantId, shopName: result.shopName, counts: result.counts });
 });
 
 app.get('/api/stats', (req, res) => res.json(stats()));
@@ -1978,7 +2221,7 @@ app.get('/api/customers/duplicates', (req, res) => {
   res.json({ groups, total: groups.reduce((s, g) => s + g.items.length, 0) });
 });
 
-app.post('/api/customers/merge', (req, res) => {
+app.post('/api/customers/merge', requireCrmPermission('manage.bulk'), (req, res) => {
   const b = req.body || {};
   const keep = customerById(b.keepId);
   if (!keep) return res.status(404).json({ error: '保留的客户不存在' });
@@ -2098,7 +2341,7 @@ app.delete('/api/customers/:id', (req, res) => {
 });
 
 /* 批量删除客户：仍有配镜记录的客户跳过（与单条删除规则一致） */
-app.post('/api/customers/batch-delete', (req, res) => {
+app.post('/api/customers/batch-delete', requireCrmPermission('manage.bulk'), (req, res) => {
   const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
   if (!ids.length) return res.status(400).json({ error: '请先勾选要删除的客户' });
   const set = new Set(ids);
@@ -2250,7 +2493,7 @@ app.delete('/api/prescriptions/:id', (req, res) => {
 });
 
 /* 批量删除配镜记录（与单条删除一致：不回滚会员联动，删前请确认） */
-app.post('/api/prescriptions/batch-delete', (req, res) => {
+app.post('/api/prescriptions/batch-delete', requireCrmPermission('manage.bulk'), (req, res) => {
   const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
   if (!ids.length) return res.status(400).json({ error: '请先勾选要删除的记录' });
   const set = new Set(ids);
@@ -2260,24 +2503,24 @@ app.post('/api/prescriptions/batch-delete', (req, res) => {
 });
 
 app.get('/api/staff', (req, res) => res.json(db.staff));
-app.post('/api/staff', (req, res) => {
+app.post('/api/staff', requireCrmPermission('manage.staff'), (req, res) => {
   const b = req.body || {};
   if (!b.name) return res.status(400).json({ error: '姓名必填' });
   const s = { id: uid('s_'), name: b.name, role: b.role || '销售', phone: b.phone || '', active: b.active !== false };
   db.staff.push(s); saveDB(); res.json(s);
 });
-app.put('/api/staff/:id', (req, res) => {
+app.put('/api/staff/:id', requireCrmPermission('manage.staff'), (req, res) => {
   const s = db.staff.find((x) => x.id === req.params.id);
   if (!s) return res.status(404).json({ error: '员工不存在' });
   Object.assign(s, req.body || {}); saveDB(); res.json(s);
 });
-app.delete('/api/staff/:id', (req, res) => {
+app.delete('/api/staff/:id', requireCrmPermission('manage.staff'), (req, res) => {
   const idx = db.staff.findIndex((x) => x.id === req.params.id);
   if (idx < 0) return res.status(404).json({ error: '员工不存在' });
   db.staff.splice(idx, 1); saveDB(); res.json({ ok: true });
 });
 
-app.put('/api/settings', (req, res) => {
+app.put('/api/settings', requireCrmPermission('manage.settings'), (req, res) => {
   const b = req.body || {};
   const { auth, ...safe } = b;
   db.settings = { ...db.settings, ...safe }; saveDB(); res.json(publicSettings());
@@ -2464,22 +2707,26 @@ function localStamp() {
   return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 }
 
-app.get('/api/backup', (req, res) => {
+app.get('/api/backup', requireCrmPermission('data.backup'), (req, res) => {
+  const tenantId = tenantStore.currentTenantId();
   try {
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent('配镜CRM备份_' + localStamp() + '.json')}`);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.send(fs.readFileSync(DB_FILE));
+    tenantStore.flushTenant(tenantId);
+    res.send(fs.readFileSync(tenantStore.dbFileForTenant(tenantId)));
   } catch (e) {
-    res.status(500).json({ error: '备份失败：' + e.message });
+    res.status(500).json({ error: '备份失败' });
   }
 });
 
-app.post('/api/admin/clear-demo', (req, res) => {
+app.post('/api/admin/clear-demo', requireCrmPermission('manage.clear'), (req, res) => {
+  const tenantId = tenantStore.currentTenantId();
   try {
-    const dir = path.join(DATA_DIR, 'backups');
+    const dir = tenantStore.backupDirForTenant(tenantId);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     const backup = path.join(dir, `db-${localStamp()}.json`);
-    fs.copyFileSync(DB_FILE, backup);
+    tenantStore.flushTenant(tenantId);
+    fs.copyFileSync(tenantStore.dbFileForTenant(tenantId), backup);
     const scope = (req.body && req.body.scope) === 'all' ? 'all' : 'business';
     db.customers = [];
     db.prescriptions = [];
@@ -2497,11 +2744,11 @@ app.post('/api/admin/clear-demo', (req, res) => {
       db.activities = [];
     }
     _cacheEpoch++; // 清空后使随访建议/生命周期/RFM/LTV 缓存立即失效
-    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2), 'utf8');
-    res.json({ ok: true, scope, backup: path.basename(backup), backupPath: backup });
+    tenantStore.flushTenant(tenantId);
+    res.json({ ok: true, scope, backup: path.basename(backup), ...(DEPLOY_MODE === 'standalone' ? { backupPath: backup } : {}) });
   } catch (e) {
-    console.error('清空失败', e);
-    res.status(500).json({ error: '清空失败：' + e.message });
+    console.error('清空失败', e && e.code ? e.code : 'internal');
+    res.status(500).json({ error: '清空失败' });
   }
 });
 
@@ -2539,6 +2786,13 @@ app.get('/api/template', async (req, res) => {
 
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    try { tenantStore.flushAll(); } catch (_) { /* 退出前尽力落盘 */ }
+    process.exit(0);
+  });
+}
+
 app.listen(PORT, () => {
-  console.log(`\n  配镜 CRM 已启动：http://localhost:${PORT}\n`);
+  console.log(`\n  配镜 CRM 已启动：http://localhost:${PORT}（模式：${DEPLOY_MODE}，版本：${APP_VERSION}）\n`);
 });

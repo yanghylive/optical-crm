@@ -21,19 +21,27 @@ const money = (n) => '¥' + Number(n || 0).toLocaleString('zh-CN', { maximumFrac
 const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const monthStart = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`; };
 
-const TOKEN_KEY = 'oc_token';
-const getToken = () => localStorage.getItem(TOKEN_KEY) || '';
-const setToken = (t) => localStorage.setItem(TOKEN_KEY, t);
-const clearToken = () => localStorage.removeItem(TOKEN_KEY);
-const authUrl = (u) => u + (u.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(getToken());
+/* 会话走服务端 HttpOnly Cookie（oc_session），前端不再保存/拼接任何 token */
+state.mode = 'standalone';
+const authUrl = (u) => u;
+function handleUnauthorized(data, message) {
+  const mode = (data && data.mode) || state.mode || 'standalone';
+  if (mode === 'cloud') {
+    state.mode = 'cloud';
+    showCloudReentry(message || '请从万象市集选择组织后，重新打开「眼镜店 CRM · 行业版」。');
+    return;
+  }
+  showLogin(message || '登录已失效（服务重启或超时），请重新登录');
+}
 
 async function api(url, opts = {}) {
-  opts.headers = Object.assign({}, opts.headers, getToken() ? { Authorization: 'Bearer ' + getToken() } : {});
+  opts.credentials = 'same-origin';
   const res = await fetch(url, opts);
   if (res.status === 401) {
-    clearToken();
-    showLogin('登录已失效（服务重启或超时），请重新登录');
-    const err = new Error(''); err.silent = true; // 静默：只弹登录框，不报错
+    let data = null;
+    try { data = await res.clone().json(); } catch (e) { /* 非 JSON 401 */ }
+    handleUnauthorized(data, '');
+    const err = new Error(''); err.silent = true; // 静默：只弹登录/重新打开提示，不报错
     throw err;
   }
   const ct = res.headers.get('content-type') || '';
@@ -42,18 +50,65 @@ async function api(url, opts = {}) {
   return data;
 }
 
+/* 云模式：不提供密码登录框，只提示从万象市集重新打开 */
+function showCloudReentry(message) {
+  const root = $('#modalRoot');
+  if (!root) return;
+  root.innerHTML = `
+    <div class="modal-mask" data-cloud-reentry>
+      <div class="modal narrow">
+        <div class="modal-head"><div><div class="modal-title">眼镜店 CRM · 行业版</div><div class="modal-sub">请从万象市集打开</div></div></div>
+        <div class="modal-body">
+          <div class="hint" style="margin-top:8px;line-height:1.7">${esc(message || '请从万象市集选择组织后，重新打开「眼镜店 CRM · 行业版」。')}</div>
+        </div>
+        <div class="modal-foot"><button class="btn primary" id="cloudReopenBtn" style="width:100%">重新加载</button></div>
+      </div>
+    </div>`;
+  const btn = $('#cloudReopenBtn', root);
+  if (btn) btn.onclick = () => location.reload();
+}
+
 /* ---------------- 登录 / 改密码 ---------------- */
+/* 云模式：显示当前组织/用户/CRM 角色；隐藏密码相关入口（standalone 保持原样） */
+function applyContext(ctx) {
+  const c = ctx || {};
+  const cp = $('#btnChangePwd'), st = $('#btnSettings');
+  if (c.mode === 'cloud') {
+    state.mode = 'cloud';
+    if (cp) cp.style.display = 'none';
+    if (st && c.permissions && c.permissions.manage === false) st.style.display = 'none';
+    if (c.shopName) { state.settings.shopName = c.shopName; $('#shopName').textContent = c.shopName; }
+    const roleNames = { owner: '店主', store_manager: '店长', staff: '员工' };
+    const u = c.user || {};
+    let badge = $('#ctxUserBadge');
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.id = 'ctxUserBadge';
+      badge.className = 'tag gray';
+      const top = document.querySelector('.top-actions');
+      if (top) top.insertBefore(badge, top.querySelector('#topActions') || top.firstChild);
+    }
+    badge.textContent = `${u.displayName || ''}${u.crmRole ? ' · ' + (roleNames[u.crmRole] || u.crmRole) : ''}`;
+  } else {
+    state.mode = 'standalone';
+    if (cp) cp.style.display = '';
+    if (st) st.style.display = '';
+  }
+}
 /* 拉取门店设置 + 首屏数据（初始化与重新登录后都要调用，避免登录后来源/分类等下拉为空） */
 async function loadBoot() {
   const boot = await api('/api/bootstrap');
   _bootCache = boot;
   state.settings = boot.settings;
   state.lanUrls = boot.lanUrls || [];
+  state.context = boot.context || null;
+  applyContext(state.context);
   $('#shopName').textContent = boot.settings.shopName || '明视眼镜';
   document.title = `${boot.settings.shopName || '明视眼镜'} · 配镜客户管理`;
   return boot;
 }
 function showLogin(msg) {
+  if (state.mode === 'cloud') { showCloudReentry(msg || '请从万象市集选择组织后，重新打开「眼镜店 CRM · 行业版」。'); return; }
   const root = $('#modalRoot');
   root.innerHTML = `
     <div class="modal-mask">
@@ -69,10 +124,10 @@ function showLogin(msg) {
   const doLogin = async () => {
     const pwd = $('#loginPwd', root).value;
     try {
-      const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pwd }) });
+      const r = await fetch('/api/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pwd }) });
       const j = await r.json();
       if (!r.ok) { $('#loginMsg', root).textContent = j.error || '登录失败'; $('#loginMsg', root).style.color = 'var(--danger)'; return; }
-      setToken(j.token); root.innerHTML = '';
+      root.innerHTML = ''; // 会话由服务端 HttpOnly Cookie 承载，前端不保存 token
       if (j.mustChange) { toast('请先修改默认密码'); openChangePassword(true); }
       try { await loadBoot(); } catch (e) { if (!e || !e.silent) toast((e && e.message) || '加载门店设置失败', 'error'); return; }
       route();
@@ -187,8 +242,10 @@ async function renderDashboard() {
   state.lanUrls = boot.lanUrls || [];
   state.stats = boot.stats;
   state.recent = boot.recent;
-  $('#shopName').textContent = boot.settings.shopName || '明视眼镜';
-  document.title = `${boot.settings.shopName || '明视眼镜'} · 配镜客户管理`;
+  state.context = boot.context || state.context || null;
+  applyContext(state.context);
+  $('#shopName').textContent = state.settings.shopName || '明视眼镜';
+  document.title = `${state.settings.shopName || '明视眼镜'} · 配镜客户管理`;
 
   const s = boot.stats;
   const maxDay = Math.max(1, ...s.days.map((d) => d.amount));
@@ -2393,7 +2450,17 @@ function renderImport() {
 function openSettings() {
   const s = state.settings || {};
   const list = (arr) => (arr || []).join('\n');
+  const cloudOwner = state.context && state.context.mode === 'cloud' && state.context.user && state.context.user.crmRole === 'owner';
+  const showBind = cloudOwner && !state.context.legacyBound;
+  const bindSection = showBind ? `
+    <div class="form-section" id="bindSection">
+      <div class="section-title">绑定门店既有数据</div>
+      <div class="hint" style="line-height:1.7">如果本店已有旧版 CRM 数据，由运维生成一次性绑定码后在此提交，即可把既有客户/配镜/会员数据绑定到当前组织（绑定码一次性、有过期时间，仅店主可提交）。</div>
+      <div class="field" style="margin-top:8px"><label>一次性绑定码</label><input class="input" id="bindCode" autocomplete="off" placeholder="请输入运维提供的一次性绑定码"></div>
+      <button class="btn" id="bindBtn">提交绑定</button>
+    </div>` : '';
   const body = `
+    ${bindSection}
     <div class="form-section">
       <div class="section-title">基本信息</div>
       <div class="form-grid">
@@ -2449,6 +2516,19 @@ function openSettings() {
     footer: '<button class="btn" data-cancel>取消</button><button class="btn primary" id="saveSettings">保存</button>',
   });
   root.querySelector('[data-cancel]').onclick = close;
+  const bindBtn = $('#bindBtn', root);
+  if (bindBtn) bindBtn.onclick = async () => {
+    const code = $('#bindCode', root).value.trim();
+    if (!code) return toast('请输入绑定码', 'error');
+    try {
+      const r = await api('/api/tenant/bind', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }) });
+      toast(`已绑定门店数据（客户 ${r.counts.customers} / 配镜单 ${r.counts.prescriptions} / 会员 ${r.counts.members}）`);
+      close();
+      _bootCache = null;
+      await loadBoot();
+      route();
+    } catch (e) { toast(e.message || '绑定失败', 'error'); }
+  };
   root.querySelector('#saveSettings').onclick = async () => {
     const lines = (v) => v.split('\n').map((x) => x.trim()).filter(Boolean);
     const payload = {
@@ -2479,14 +2559,21 @@ function bindAccount() {
   const cp = $('#btnChangePwd'), lo = $('#btnLogout'), st = $('#btnSettings');
   if (cp) cp.onclick = () => openChangePassword(false);
   if (st) st.onclick = () => openSettings();
-  if (lo) lo.onclick = async () => { try { await api('/api/logout', { method: 'POST' }); } catch (e) {} clearToken(); showLogin('已退出，请重新登录'); };
+  if (lo) lo.onclick = async () => {
+    try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
+    if (state.mode === 'cloud') showCloudReentry('已退出，请从万象市集重新打开「眼镜店 CRM · 行业版」。');
+    else showLogin('已退出，请重新登录');
+  };
 }
 (async function init() {
   bindAccount();
   window.addEventListener('hashchange', route);
-  if (!getToken()) { showLogin(); return; }
+  try {
+    const health = await fetch('/api/health', { credentials: 'same-origin' }).then((r) => r.json());
+    if (health && health.mode) state.mode = health.mode;
+  } catch (e) { /* health 不可达时按 standalone 处理，后续 API 会给出登录框 */ }
   try {
     await loadBoot();
     route();
-  } catch (e) { /* 401 已由 api() 弹出登录 */ }
+  } catch (e) { /* 401 已由 api() 处理：standalone 弹密码框 / cloud 提示从万象市集重新打开 */ }
 })();

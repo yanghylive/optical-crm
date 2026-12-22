@@ -1,0 +1,82 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-12-22T00:00:00Z",
+    "component": {
+      "type": "application",
+      "bom-ref": "cn.kaypal.original.optical@0.2.0",
+      "name": "眼镜店 CRM · 行业版 cloud entry",
+      "version": "0.2.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "32a0db8870bbb2ad31782f254e893f109676b6a4285e2e61c98123a493b4d098"
+        }
+      ],
+      "licenses": [
+        {
+          "license": {
+            "name": "MIT"
+          }
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "file",
+      "bom-ref": "entry-index-html",
+      "name": "index.html",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9f80ca67278b7b9c2665d4443906ddc5bbdf40f197cc64e11b7de680ebb280ae"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "entry-icon-png",
+      "name": "icon.png",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c13d7fac1017c00a031db848cc1dbf498b5e0a6a7ea74248a31ef81b253cccfb"
+        }
+      ]
+    },
+    {
+      "type": "file",
+      "bom-ref": "entry-notice",
+      "name": "NOTICE.txt",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "09dd3af8d7f667d411047cc400485d657c0b3fa4b5fb7754f5a8b2e8f478312a"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "cn.kaypal.original.optical@0.2.0",
+      "dependsOn": [
+        "entry-index-html",
+        "entry-icon-png",
+        "entry-notice"
+      ]
+    }
+  ],
+  "properties": [
+    {
+      "name": "wanxiang:scope",
+      "value": "Static cloud entry only; excludes hosted application and its runtime dependencies."
+    },
+    {
+      "name": "wanxiang:hosted-application-license",
+      "value": "MIT"
+    }
+  ]
+}
