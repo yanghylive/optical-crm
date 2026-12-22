@@ -11,6 +11,8 @@ COPY app/package.json app/package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY app/server.js ./
+COPY app/lib ./lib
+COPY app/scripts ./scripts
 COPY app/public ./public
 COPY app/LICENSE app/THIRD-PARTY-LICENSES.md ./
 
