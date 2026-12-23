@@ -538,6 +538,13 @@ function oidcCallbackUrl() {
   if (!KAYPAL_CONFIG.publicBaseUrl) return '';
   return `${KAYPAL_CONFIG.publicBaseUrl}/api/kaypal/oidc/callback`;
 }
+function safeCrmReturnTo(value) {
+  if (typeof value !== 'string') return '/';
+  const target = value.trim();
+  if (!target || target.length > 512 || !target.startsWith('/') || target.startsWith('//') ||
+      /[\\\r\n]/.test(target)) return '/';
+  return target;
+}
 app.get('/api/kaypal/login', (req, res) => {
   if (DEPLOY_MODE !== 'cloud') return res.status(404).type('text/plain').send('Not Found');
   res.set('Cache-Control', 'no-store');
@@ -549,7 +556,10 @@ app.get('/api/kaypal/login', (req, res) => {
   const state = crypto.randomBytes(32).toString('base64url');
   const codeVerifier = crypto.randomBytes(32).toString('base64url');
   const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-  oidcPending.set(state, { codeVerifier, redirectUri: callback, createdAt: Date.now() });
+  oidcPending.set(state, {
+    codeVerifier, redirectUri: callback, createdAt: Date.now(),
+    returnTo: safeCrmReturnTo(req.query.returnTo),
+  });
   while (oidcPending.size > OIDC_PENDING_MAX) {
     const oldest = oidcPending.keys().next().value;
     if (!oldest) break;
@@ -601,7 +611,7 @@ app.get('/api/kaypal/oidc/callback', async (req, res) => {
       return fail(403, '该账号在 CRM 中已停用，请联系门店管理员。');
     }
     establishCloudSession(req, res, login.p, exchanged.session, login.crmRole);
-    return res.redirect(302, '/');
+    return res.redirect(302, pending.returnTo || '/');
   } catch (error) {
     console.error('[kaypal-oidc] 登录失败', error && error.code ? error.code : 'internal');
     return fail(500, '暂时无法登录眼镜店 CRM，请稍后重试。');

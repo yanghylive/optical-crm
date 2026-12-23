@@ -68,7 +68,10 @@ function showCloudReentry(message) {
       </div>
     </div>`;
   const loginBtn = $('#cloudLoginBtn', root);
-  if (loginBtn) loginBtn.onclick = () => { location.href = '/api/kaypal/login'; };
+  if (loginBtn) loginBtn.onclick = () => {
+    const next = location.pathname + location.search + location.hash;
+    location.href = '/api/kaypal/login?returnTo=' + encodeURIComponent(next || '/');
+  };
   const btn = $('#cloudReopenBtn', root);
   if (btn) btn.onclick = () => location.reload();
 }

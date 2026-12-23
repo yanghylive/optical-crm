@@ -533,7 +533,7 @@ test('cloud：浏览器直接访问走 OIDC 登录（PKCE + browser-exchange）�
       CRM_TEST_MOCK_KAYPAL: '1',
     });
 
-    const login = await request(app.port, { path: '/api/kaypal/login' });
+    const login = await request(app.port, { path: '/api/kaypal/login?returnTo=%2F%23%2Fdashboard' });
     assert.equal(login.status, 302);
     const authorize = new URL(login.headers.location);
     assert.equal(authorize.origin, `http://127.0.0.1:${mockPort}`);
@@ -552,7 +552,7 @@ test('cloud：浏览器直接访问走 OIDC 登录（PKCE + browser-exchange）�
       path: `/api/kaypal/oidc/callback?code=oidc-code-owner&state=${encodeURIComponent(state)}`,
     });
     assert.equal(callback.status, 302);
-    assert.equal(callback.headers.location, '/');
+    assert.equal(callback.headers.location, '/#/dashboard');
     assert.equal(mock.state.oidcTokenCalls, 1);
     assert.equal(mock.state.browserExchanges, 1);
     assert.equal(mock.state.lastApiKey, CREDENTIAL);
@@ -597,7 +597,20 @@ test('cloud：浏览器直接访问走 OIDC 登录（PKCE + browser-exchange）�
     const appJs = await request(app.port, { path: '/app.js' });
     assert.equal(appJs.status, 200);
     assert.match(appJs.text, /使用万象账号登录/);
-    assert.match(appJs.text, /\/api\/kaypal\/login/);
+    assert.match(appJs.text, /\/api\/kaypal\/login\?returnTo=/);
+    // 跨站 returnTo 被拒绝，回落到 /
+    const loginUnsafe = await request(app.port, { path: `/api/kaypal/login?returnTo=${encodeURIComponent('//evil.example/x')}` });
+    const stateUnsafe = new URL(loginUnsafe.headers.location).searchParams.get('state');
+    mock.state.oidcCodes.set('oidc-code-unsafe-next', { accessToken: 'oidc-token-unsafe-next' });
+    mock.state.browserTokens.set('oidc-token-unsafe-next', {
+      token: 'tok-oidc-unsafe-next', userId: 'u-oidc-unsafe-next', tenantId: 'tenant-oidc-2',
+      instanceId: 'web-2', role: 'owner', displayName: 'OIDC店主2',
+    });
+    const callbackUnsafe = await request(app.port, {
+      path: `/api/kaypal/oidc/callback?code=oidc-code-unsafe-next&state=${encodeURIComponent(stateUnsafe)}`,
+    });
+    assert.equal(callbackUnsafe.status, 302);
+    assert.equal(callbackUnsafe.headers.location, '/');
   } finally {
     await stopCrm(app);
     if (typeof mock.server.closeAllConnections === 'function') mock.server.closeAllConnections();
