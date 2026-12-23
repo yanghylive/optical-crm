@@ -218,6 +218,66 @@ test('exchangeLaunchCode：个人租户 / appId 不符 / 过期 TTL / 上游错�
   assert.equal('body' in denied, false);
 });
 
+test('exchangeOidcCode：PKCE 换票只收录 Bearer access_token，错误不透传上游报文', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return fakeResponse(200, { access_token: 'oidc-access-token-value', token_type: 'Bearer', expires_in: 3600, id_token: 'ignored' });
+  };
+  const result = await kaypal.exchangeOidcCode(cloudConfig(), {
+    code: 'oidc-code-1', redirectUri: 'https://optical.opensource.kaypal.cn/api/kaypal/oidc/callback', codeVerifier: 'verifier-1',
+  }, { fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.accessToken, 'oidc-access-token-value');
+  assert.equal(calls[0].url, 'https://vip.kaypal.cn/api/oidc/token');
+  assert.equal(calls[0].init.headers['x-kaypal-api-key'], undefined);
+  assert.equal(calls[0].init.headers['content-type'], 'application/x-www-form-urlencoded');
+  const form = new URLSearchParams(calls[0].init.body);
+  assert.equal(form.get('grant_type'), 'authorization_code');
+  assert.equal(form.get('client_id'), 'cn.kaypal.original.optical');
+  assert.equal(form.get('code'), 'oidc-code-1');
+  assert.equal(form.get('code_verifier'), 'verifier-1');
+  assert.equal(form.get('redirect_uri'), 'https://optical.opensource.kaypal.cn/api/kaypal/oidc/callback');
+
+  const invalidShape = await kaypal.exchangeOidcCode(cloudConfig(), { code: 'c', redirectUri: 'https://x/cb', codeVerifier: 'v' }, {
+    fetchImpl: async () => fakeResponse(200, { access_token: 'tok', token_type: 'mac' }),
+  });
+  assert.equal(invalidShape.ok, false);
+  assert.equal(invalidShape.code, 'KAYPAL_INVALID_OIDC_TOKEN');
+  const denied = await kaypal.exchangeOidcCode(cloudConfig(), { code: 'c', redirectUri: 'https://x/cb', codeVerifier: 'v' }, {
+    fetchImpl: async () => fakeResponse(400, { error: 'invalid_grant', error_description: 'secret detail test-only-credential-value' }),
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.code, 'invalid_grant');
+  assert.equal(JSON.stringify(denied).includes('secret'), false);
+});
+
+test('exchangeOidcAccessToken：服务端凭据 + OIDC access_token 换 app_session 并校验主体', async () => {
+  const calls = [];
+  const okBody = {
+    access_token: 'app-session-from-browser', token_type: 'Bearer', expires_in: 300, token_use: 'app_session',
+    user_id: 'u1', tenant_id: 'tenant-baotai', app_id: 'cn.kaypal.original.optical', instance_id: 'web-1', client_id: 'cn.kaypal.original.optical',
+  };
+  const fetchImpl = async (url, init) => { calls.push({ url, init }); return fakeResponse(200, okBody); };
+  const result = await kaypal.exchangeOidcAccessToken(cloudConfig(), 'oidc-access-token-value', { fetchImpl });
+  assert.equal(result.ok, true);
+  assert.equal(result.session.tenantId, 'tenant-baotai');
+  assert.equal(calls[0].url, 'https://vip.kaypal.cn/api/v1/apps/session/browser-exchange');
+  assert.equal(calls[0].init.headers['x-kaypal-api-key'], 'test-only-credential-value');
+  assert.equal(calls[0].init.headers.authorization, 'Bearer oidc-access-token-value');
+
+  const missingTenant = await kaypal.exchangeOidcAccessToken(cloudConfig(), 'tok', {
+    fetchImpl: async () => fakeResponse(403, { error: { code: 'TENANT_REQUIRED' } }),
+  });
+  assert.equal(missingTenant.ok, false);
+  assert.equal(missingTenant.code, 'TENANT_REQUIRED');
+  const personal = await kaypal.exchangeOidcAccessToken(cloudConfig(), 'tok', {
+    fetchImpl: async () => fakeResponse(200, { ...okBody, tenant_id: 'personal-u1' }),
+  });
+  assert.equal(personal.ok, false);
+  assert.equal(personal.code, 'KAYPAL_PERSONAL_TENANT_FORBIDDEN');
+});
+
 test('fetchPrincipal：校验 ok/protocolVersion/entitlement/appId/tenantId/expiresAt', async () => {
   const okBody = {
     ok: true, protocolVersion: 1, entitlement: { allowed: true },

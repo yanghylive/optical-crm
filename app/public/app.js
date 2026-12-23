@@ -28,7 +28,7 @@ function handleUnauthorized(data, message) {
   const mode = (data && data.mode) || state.mode || 'standalone';
   if (mode === 'cloud') {
     state.mode = 'cloud';
-    showCloudReentry(message || '请从万象市集选择组织后，重新打开「眼镜店 CRM · 行业版」。');
+    showCloudReentry(message || '请使用万象账号登录，或从万象市集重新打开「眼镜店 CRM · 行业版」。');
     return;
   }
   showLogin(message || '登录已失效（服务重启或超时），请重新登录');
@@ -50,20 +50,25 @@ async function api(url, opts = {}) {
   return data;
 }
 
-/* 云模式：不提供密码登录框，只提示从万象市集重新打开 */
+/* 云模式：不提供门店密码登录框；浏览器可直接走万象账号 OIDC 登录，也可从万象市集打开 */
 function showCloudReentry(message) {
   const root = $('#modalRoot');
   if (!root) return;
   root.innerHTML = `
     <div class="modal-mask" data-cloud-reentry>
       <div class="modal narrow">
-        <div class="modal-head"><div><div class="modal-title">眼镜店 CRM · 行业版</div><div class="modal-sub">请从万象市集打开</div></div></div>
+        <div class="modal-head"><div><div class="modal-title">眼镜店 CRM · 行业版</div><div class="modal-sub">登录眼镜店 CRM</div></div></div>
         <div class="modal-body">
-          <div class="hint" style="margin-top:8px;line-height:1.7">${esc(message || '请从万象市集选择组织后，重新打开「眼镜店 CRM · 行业版」。')}</div>
+          <div class="hint" style="margin-top:8px;line-height:1.7">${esc(message || '请使用万象账号登录，或从万象市集选择组织后打开「眼镜店 CRM · 行业版」。')}</div>
         </div>
-        <div class="modal-foot"><button class="btn primary" id="cloudReopenBtn" style="width:100%">重新加载</button></div>
+        <div class="modal-foot" style="flex-direction:column;gap:8px">
+          <button class="btn primary" id="cloudLoginBtn" style="width:100%">使用万象账号登录</button>
+          <button class="btn" id="cloudReopenBtn" style="width:100%">重新加载</button>
+        </div>
       </div>
     </div>`;
+  const loginBtn = $('#cloudLoginBtn', root);
+  if (loginBtn) loginBtn.onclick = () => { location.href = '/api/kaypal/login'; };
   const btn = $('#cloudReopenBtn', root);
   if (btn) btn.onclick = () => location.reload();
 }
@@ -108,7 +113,7 @@ async function loadBoot() {
   return boot;
 }
 function showLogin(msg) {
-  if (state.mode === 'cloud') { showCloudReentry(msg || '请从万象市集选择组织后，重新打开「眼镜店 CRM · 行业版」。'); return; }
+  if (state.mode === 'cloud') { showCloudReentry(msg || '请使用万象账号登录，或从万象市集重新打开「眼镜店 CRM · 行业版」。'); return; }
   const root = $('#modalRoot');
   root.innerHTML = `
     <div class="modal-mask">
@@ -2561,7 +2566,7 @@ function bindAccount() {
   if (st) st.onclick = () => openSettings();
   if (lo) lo.onclick = async () => {
     try { await api('/api/logout', { method: 'POST' }); } catch (e) {}
-    if (state.mode === 'cloud') showCloudReentry('已退出，请从万象市集重新打开「眼镜店 CRM · 行业版」。');
+    if (state.mode === 'cloud') showCloudReentry('已退出，请使用万象账号重新登录，或从万象市集打开「眼镜店 CRM · 行业版」。');
     else showLogin('已退出，请重新登录');
   };
 }

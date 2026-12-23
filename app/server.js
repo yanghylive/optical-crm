@@ -374,7 +374,7 @@ function standaloneAuth(req, res, next) {
 }
 function denyCloudSession(res, req, code, status) {
   clearSessionCookie(res, req);
-  return res.status(status || 401).json({ error: '请从万象市集重新打开眼镜店 CRM', code: code || 'AUTH_REQUIRED', mode: 'cloud' });
+  return res.status(status || 401).json({ error: '请使用万象账号登录，或从万象市集重新打开眼镜店 CRM', code: code || 'AUTH_REQUIRED', mode: 'cloud' });
 }
 async function cloudAuth(req, res, next) {
   // Cookie 会话的非只读请求必须同源（Origin 优先，其次 Referer；都缺省则拒绝）。
@@ -452,46 +452,71 @@ function lanUrls() {
 app.get('/api/health', (req, res) => res.json({ ok: true, service: 'optical-crm', version: APP_VERSION, mode: DEPLOY_MODE, time: new Date().toISOString() }));
 
 /* 云应用入口：一次性 launch_code 换 app_session → 复核 principal → 建立 HttpOnly 会话 Cookie → 302 去参数 */
-function launchErrorPage(message) {
+function launchErrorPage(message, options) {
+  const opts = options || {};
   const text = String(message || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>眼镜店 CRM · 无法打开</title><style>body{margin:0;background:#f6f6f9;color:#171a2b;font:16px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}main{max-width:560px;margin:12vh auto;padding:32px;background:#fff;border:1px solid #dedfe7;border-radius:12px}h1{font-size:24px;margin:0 0 12px}p{color:#50556b;margin:0}</style><main><h1>无法打开眼镜店 CRM</h1><p>${text}</p></main></html>`;
+  const action = opts.login
+    ? '<p style="margin-top:16px"><a href="/api/kaypal/login" style="color:#6d28d9;font-weight:600">使用万象账号登录</a></p>'
+    : '';
+  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>眼镜店 CRM · 无法打开</title><style>body{margin:0;background:#f6f6f9;color:#171a2b;font:16px/1.7 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif}main{max-width:560px;margin:12vh auto;padding:32px;background:#fff;border:1px solid #dedfe7;border-radius:12px}h1{font-size:24px;margin:0 0 12px}p{color:#50556b;margin:0}</style><main><h1>无法打开眼镜店 CRM</h1><p>${text}</p>${action}</main></html>`;
+}
+function clearExistingCrmSession(req) {
+  const oldCookies = crmSessionLib.parseCookies(req.headers.cookie);
+  if (oldCookies[crmSessionLib.COOKIE_NAME]) crmSessions.destroy(oldCookies[crmSessionLib.COOKIE_NAME]);
+}
+function resolveCloudCrmRole(p) {
+  tenantStore.registerTenant(p.tenantId, null);
+  return tenantStore.runWithTenant(p.tenantId, () => {
+    const dbc = tenantStore.currentDb();
+    const resolved = roles.resolveCrmRole(dbc, p);
+    if (!resolved.role) return null;
+    if (resolved.changed) saveDB();
+    return resolved.role;
+  });
+}
+function establishCloudSession(req, res, p, appSession, crmRole) {
+  const session = crmSessions.create({
+    tenantId: p.tenantId, userId: p.userId, appSession, principal: p, crmRole,
+  });
+  setSessionCookie(res, session.id, req);
+  res.setHeader('Cache-Control', 'no-store');
+  return session;
+}
+async function verifyCloudLoginSession(exchanged) {
+  const principalRes = await kaypalAuth.fetchPrincipal(KAYPAL_CONFIG, exchanged.session.accessToken);
+  if (!principalRes.ok) {
+    return { ok: false, reason: 'principal', code: principalRes.code, status: principalRes.status };
+  }
+  const p = principalRes.principal;
+  if (p.userId !== exchanged.session.userId || p.tenantId !== exchanged.session.tenantId ||
+      p.instanceId !== exchanged.session.instanceId) {
+    return { ok: false, reason: 'mismatch', status: 403 };
+  }
+  const crmRole = resolveCloudCrmRole(p);
+  if (!crmRole) return { ok: false, reason: 'role', status: 403 };
+  return { ok: true, p, crmRole };
 }
 app.get('/api/kaypal/launch', async (req, res) => {
   if (DEPLOY_MODE !== 'cloud') return res.status(404).type('text/plain').send('Not Found');
   res.set('Cache-Control', 'no-store');
-  const fail = (status, message) => res.status(status).type('html').send(launchErrorPage(message));
+  const fail = (status, message) => res.status(status).type('html').send(launchErrorPage(message, { login: true }));
   const code = typeof req.query.launch_code === 'string' ? req.query.launch_code.trim() : '';
   const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
   if (!code || code.length > 512 || !clientId || clientId !== KAYPAL_CONFIG.appId) {
     return fail(400, '启动参数无效或已过期，请在万象市集中选择组织后重新打开眼镜店 CRM。');
   }
   // 同一浏览器已有旧会话先作废；无论成功失败都不把 launch_code 留在最终地址栏
-  const oldCookies = crmSessionLib.parseCookies(req.headers.cookie);
-  if (oldCookies[crmSessionLib.COOKIE_NAME]) crmSessions.destroy(oldCookies[crmSessionLib.COOKIE_NAME]);
+  clearExistingCrmSession(req);
   try {
     const exchanged = await kaypalAuth.exchangeLaunchCode(KAYPAL_CONFIG, code);
     if (!exchanged.ok) return fail(401, '请在万象市集中选择组织后重新打开眼镜店 CRM。');
-    const principalRes = await kaypalAuth.fetchPrincipal(KAYPAL_CONFIG, exchanged.session.accessToken);
-    if (!principalRes.ok) return fail(403, '当前组织暂无法访问眼镜店 CRM，请联系门店管理员确认成员资格与订阅权益。');
-    const p = principalRes.principal;
-    if (p.userId !== exchanged.session.userId || p.tenantId !== exchanged.session.tenantId ||
-        p.instanceId !== exchanged.session.instanceId) {
-      return fail(403, '会话主体校验失败，请重新打开眼镜店 CRM。');
+    const login = await verifyCloudLoginSession(exchanged);
+    if (!login.ok) {
+      if (login.reason === 'principal') return fail(403, '当前组织暂无法访问眼镜店 CRM，请联系门店管理员确认成员资格与订阅权益。');
+      if (login.reason === 'mismatch') return fail(403, '会话主体校验失败，请重新打开眼镜店 CRM。');
+      return fail(403, '该账号在 CRM 中已停用，请联系门店管理员。');
     }
-    tenantStore.registerTenant(p.tenantId, null);
-    const crmRole = tenantStore.runWithTenant(p.tenantId, () => {
-      const dbc = tenantStore.currentDb();
-      const resolved = roles.resolveCrmRole(dbc, p);
-      if (!resolved.role) return null;
-      if (resolved.changed) saveDB();
-      return resolved.role;
-    });
-    if (!crmRole) return fail(403, '该账号在 CRM 中已停用，请联系门店管理员。');
-    const session = crmSessions.create({
-      tenantId: p.tenantId, userId: p.userId, appSession: exchanged.session, principal: p, crmRole,
-    });
-    setSessionCookie(res, session.id, req);
-    res.setHeader('Cache-Control', 'no-store');
+    establishCloudSession(req, res, login.p, exchanged.session, login.crmRole);
     return res.redirect(302, '/');
   } catch (error) {
     console.error('[kaypal-launch] 打开失败', error && error.code ? error.code : 'internal');
@@ -499,9 +524,93 @@ app.get('/api/kaypal/launch', async (req, res) => {
   }
 });
 
+/* 浏览器直接访问：Kaypal OIDC 授权码 + PKCE → 本应用 access_token → 平台 browser-exchange 换 app_session */
+const OIDC_PENDING_TTL_MS = 10 * 60 * 1000;
+const OIDC_PENDING_MAX = 500;
+const oidcPending = new Map();
+function pruneOidcPending() {
+  const now = Date.now();
+  for (const [key, value] of oidcPending) {
+    if (now - value.createdAt > OIDC_PENDING_TTL_MS) oidcPending.delete(key);
+  }
+}
+function oidcCallbackUrl() {
+  if (!KAYPAL_CONFIG.publicBaseUrl) return '';
+  return `${KAYPAL_CONFIG.publicBaseUrl}/api/kaypal/oidc/callback`;
+}
+app.get('/api/kaypal/login', (req, res) => {
+  if (DEPLOY_MODE !== 'cloud') return res.status(404).type('text/plain').send('Not Found');
+  res.set('Cache-Control', 'no-store');
+  const callback = oidcCallbackUrl();
+  if (!/^https:\/\//i.test(callback)) {
+    return res.status(503).type('html').send(launchErrorPage('登录入口配置不完整，请联系门店管理员。'));
+  }
+  pruneOidcPending();
+  const state = crypto.randomBytes(32).toString('base64url');
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  oidcPending.set(state, { codeVerifier, redirectUri: callback, createdAt: Date.now() });
+  while (oidcPending.size > OIDC_PENDING_MAX) {
+    const oldest = oidcPending.keys().next().value;
+    if (!oldest) break;
+    oidcPending.delete(oldest);
+  }
+  const authorize = new URL('/api/oidc/authorize', KAYPAL_CONFIG.apiOrigin);
+  authorize.searchParams.set('response_type', 'code');
+  authorize.searchParams.set('client_id', KAYPAL_CONFIG.appId);
+  authorize.searchParams.set('redirect_uri', callback);
+  authorize.searchParams.set('scope', 'openid profile email');
+  authorize.searchParams.set('state', state);
+  authorize.searchParams.set('code_challenge', codeChallenge);
+  authorize.searchParams.set('code_challenge_method', 'S256');
+  return res.redirect(302, authorize.toString());
+});
+app.get('/api/kaypal/oidc/callback', async (req, res) => {
+  if (DEPLOY_MODE !== 'cloud') return res.status(404).type('text/plain').send('Not Found');
+  res.set('Cache-Control', 'no-store');
+  const fail = (status, message) => res.status(status).type('html').send(launchErrorPage(message, { login: true }));
+  if (typeof req.query.error === 'string' && req.query.error) {
+    return fail(400, '万象账号登录未完成，请重新登录。');
+  }
+  const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+  const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+  if (!state || state.length > 256 || !code || code.length > 2048) {
+    return fail(400, '登录参数无效或已过期，请重新登录。');
+  }
+  pruneOidcPending();
+  const pending = oidcPending.get(state);
+  oidcPending.delete(state); // 一次性
+  if (!pending) return fail(400, '登录已过期，请返回重新登录。');
+  clearExistingCrmSession(req);
+  try {
+    const token = await kaypalAuth.exchangeOidcCode(KAYPAL_CONFIG, {
+      code, redirectUri: pending.redirectUri, codeVerifier: pending.codeVerifier,
+    });
+    if (!token.ok) return fail(401, '万象账号登录失败，请重新登录。');
+    const exchanged = await kaypalAuth.exchangeOidcAccessToken(KAYPAL_CONFIG, token.accessToken);
+    if (!exchanged.ok) {
+      if (exchanged.code === 'TENANT_REQUIRED') return fail(403, '当前账号尚未加入企业组织，请先在万象市集加入或创建组织后再登录眼镜店 CRM。');
+      if (exchanged.code === 'ENTITLEMENT_DENIED') return fail(403, '当前账号没有眼镜店 CRM 的访问权益，请确认万象市集会员或企业组织状态。');
+      if (exchanged.code === 'MEMBERSHIP_REVOKED') return fail(403, '当前账号的组织成员资格已失效，请联系组织管理员。');
+      return fail(401, '无法建立眼镜店 CRM 会话，请重新登录。');
+    }
+    const login = await verifyCloudLoginSession(exchanged);
+    if (!login.ok) {
+      if (login.reason === 'principal') return fail(403, '当前组织暂无法访问眼镜店 CRM，请联系门店管理员确认成员资格与会员权益。');
+      if (login.reason === 'mismatch') return fail(403, '会话主体校验失败，请重新登录。');
+      return fail(403, '该账号在 CRM 中已停用，请联系门店管理员。');
+    }
+    establishCloudSession(req, res, login.p, exchanged.session, login.crmRole);
+    return res.redirect(302, '/');
+  } catch (error) {
+    console.error('[kaypal-oidc] 登录失败', error && error.code ? error.code : 'internal');
+    return fail(500, '暂时无法登录眼镜店 CRM，请稍后重试。');
+  }
+});
+
 app.post('/api/login', (req, res) => {
   if (DEPLOY_MODE === 'cloud') {
-    return res.status(410).json({ error: '请从万象市集打开眼镜店 CRM', code: 'LOCAL_PASSWORD_DISABLED', mode: 'cloud' });
+    return res.status(410).json({ error: '请使用万象账号登录，或从万象市集打开眼镜店 CRM', code: 'LOCAL_PASSWORD_DISABLED', mode: 'cloud' });
   }
   const { password } = req.body || {};
   if (!password) return res.status(400).json({ error: '请输入密码' });

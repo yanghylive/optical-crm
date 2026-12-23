@@ -145,6 +145,62 @@ async function exchangeLaunchCode(config, code, opts) {
   return validated;
 }
 
+/** 浏览器 OIDC 授权码 → access_token（公共客户端 PKCE，无 client_secret）。 */
+async function exchangeOidcCode(config, input, opts) {
+  const payload = input || {};
+  if (typeof payload.code !== 'string' || !payload.code || payload.code.length > 2048 ||
+      typeof payload.redirectUri !== 'string' || !payload.redirectUri ||
+      typeof payload.codeVerifier !== 'string' || !payload.codeVerifier) {
+    return { ok: false, code: 'INVALID_OIDC_CODE', status: 400 };
+  }
+  const fetchImpl = (opts && opts.fetchImpl) || fetch;
+  const form = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: payload.code,
+    redirect_uri: payload.redirectUri,
+    client_id: config.appId,
+    code_verifier: payload.codeVerifier,
+  });
+  let response;
+  try {
+    response = await fetchImpl(`${config.apiOrigin}/api/oidc/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: form.toString(),
+      signal: AbortSignal.timeout((opts && opts.timeoutMs) || REQUEST_TIMEOUT_MS),
+    });
+  } catch (_) {
+    return { ok: false, status: 0, code: 'KAYPAL_UNAVAILABLE' };
+  }
+  let data = null;
+  try { data = await response.json(); } catch (_) { data = null; }
+  if (!response.ok) {
+    const rawCode = data && typeof data.error === 'string' ? data.error : '';
+    const code = /^[A-Za-z0-9_]{1,64}$/.test(rawCode) ? rawCode : `KAYPAL_HTTP_${response.status}`;
+    return { ok: false, status: response.status, code };
+  }
+  if (!data || data.token_type !== 'Bearer' || typeof data.access_token !== 'string' || !data.access_token ||
+      data.access_token.length > 8192) {
+    return { ok: false, status: 502, code: 'KAYPAL_INVALID_OIDC_TOKEN' };
+  }
+  const expiresIn = Number(data.expires_in);
+  return { ok: true, accessToken: data.access_token, expiresIn: Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : 0 };
+}
+
+/** 浏览器 OIDC access_token → app_session（服务端 App Credential 调用平台 bridge）。 */
+async function exchangeOidcAccessToken(config, oidcAccessToken, opts) {
+  if (typeof oidcAccessToken !== 'string' || !oidcAccessToken || oidcAccessToken.length > 8192) {
+    return { ok: false, code: 'INVALID_OIDC_TOKEN', status: 400 };
+  }
+  const result = await kaypalPost(config, '/api/v1/apps/session/browser-exchange', {
+    ...(opts || {}), bearer: oidcAccessToken, body: {},
+  });
+  if (!result.ok) return { ok: false, code: result.code, status: result.status };
+  const validated = validateTokenResponse(config, result.body, null);
+  if (!validated.ok) return { ok: false, code: validated.code, status: 502 };
+  return validated;
+}
+
 /** 每次业务请求复核 principal / entitlement。 */
 async function fetchPrincipal(config, accessToken, opts) {
   if (typeof accessToken !== 'string' || !accessToken) return { ok: false, code: 'AUTH_REQUIRED', status: 401 };
@@ -209,6 +265,8 @@ module.exports = {
   parseConfig,
   isPersonalTenant,
   exchangeLaunchCode,
+  exchangeOidcCode,
+  exchangeOidcAccessToken,
   fetchPrincipal,
   refreshAppSession,
   shouldRefresh,

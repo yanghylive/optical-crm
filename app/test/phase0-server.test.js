@@ -9,6 +9,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -163,6 +164,11 @@ function createMockKaypal() {
     lastApiKey: '',
     tokens: new Map(), // token -> { userId, tenantId, instanceId, role, displayName, status }
     codes: new Map(), // code -> { userId, tenantId, instanceId, role, displayName, ttl, token, refreshToken, refreshTtl }
+    oidcTokenCalls: 0,
+    browserExchanges: 0,
+    lastOidcForm: null,
+    oidcCodes: new Map(), // code -> { accessToken }
+    browserTokens: new Map(), // OIDC access token -> app_session mapping / error
   };
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -176,12 +182,37 @@ function createMockKaypal() {
         res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify(payload));
       };
+      if (req.url === '/api/oidc/token' && req.method === 'POST') {
+        state.oidcTokenCalls++;
+        const form = new URLSearchParams(raw);
+        state.lastOidcForm = Object.fromEntries(form.entries());
+        if (form.get('client_id') !== APP_ID) return send(400, { error: 'invalid_client' });
+        const entry = state.oidcCodes.get(form.get('code'));
+        if (!entry) return send(400, { error: 'invalid_grant' });
+        state.oidcCodes.delete(form.get('code'));
+        return send(200, { access_token: entry.accessToken, token_type: 'Bearer', expires_in: 3600, id_token: 'ignored' });
+      }
       state.lastApiKey = req.headers['x-kaypal-api-key'] || '';
       if (state.lastApiKey !== CREDENTIAL) return send(401, { error: { code: 'AUTH_REQUIRED' } });
       const bearer = (() => {
         const m = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
         return m ? m[1].trim() : '';
       })();
+      if (req.url === '/api/v1/apps/session/browser-exchange' && req.method === 'POST') {
+        state.browserExchanges++;
+        const entry = state.browserTokens.get(bearer);
+        if (!entry) return send(401, { error: { code: 'AUTH_REQUIRED' } });
+        if (entry.errorCode) return send(entry.errorStatus || 403, { error: { code: entry.errorCode } });
+        state.tokens.set(entry.token, {
+          userId: entry.userId, tenantId: entry.tenantId, instanceId: entry.instanceId,
+          role: entry.role, displayName: entry.displayName, status: 'active',
+        });
+        return send(200, {
+          access_token: entry.token, token_type: 'Bearer', expires_in: entry.ttl || 300, token_use: 'app_session',
+          user_id: entry.userId, tenant_id: entry.tenantId, app_id: APP_ID, instance_id: entry.instanceId,
+          request_id: 'req-browser', client_id: APP_ID, return_to: '',
+        });
+      }
       if (req.url === '/api/v1/apps/token/exchange' && req.method === 'POST') {
         state.exchangeCalls++;
         const entry = state.codes.get(body.code);
@@ -472,6 +503,101 @@ test('cloud：launch 换票、租户 A/B 隔离、角色矩阵、撤销/权益/�
     assert.equal(auditText.includes(CREDENTIAL), false);
     assert.equal(auditText.includes('tok-owner-a'), false);
     assert.match(auditText, /"method":"POST"/);
+  } finally {
+    await stopCrm(app);
+    if (typeof mock.server.closeAllConnections === 'function') mock.server.closeAllConnections();
+    await new Promise((resolve) => mock.server.close(resolve));
+  }
+});
+
+test('cloud：浏览器直接访问走 OIDC 登录（PKCE + browser-exchange）建立同一 oc_session', async () => {
+  const mock = createMockKaypal();
+  let app = null;
+  await new Promise((resolve) => mock.server.listen(0, '127.0.0.1', resolve));
+  try {
+    const mockPort = mock.server.address().port;
+    mock.state.oidcCodes.set('oidc-code-owner', { accessToken: 'oidc-token-owner' });
+    mock.state.browserTokens.set('oidc-token-owner', {
+      token: 'tok-oidc-owner', userId: 'u-oidc-owner', tenantId: 'tenant-oidc',
+      instanceId: 'web-1', role: 'owner', displayName: 'OIDC店主',
+    });
+    mock.state.oidcCodes.set('oidc-code-no-tenant', { accessToken: 'oidc-token-no-tenant' });
+    mock.state.browserTokens.set('oidc-token-no-tenant', { errorCode: 'TENANT_REQUIRED', errorStatus: 403 });
+
+    app = await startCrm({
+      DEPLOY_MODE: 'cloud',
+      KAYPAL_API_ORIGIN: `http://127.0.0.1:${mockPort}`,
+      KAYPAL_APP_CREDENTIAL: CREDENTIAL,
+      KAYPAL_APP_ID: APP_ID,
+      PUBLIC_BASE_URL: PUBLIC_BASE,
+      CRM_TEST_MOCK_KAYPAL: '1',
+    });
+
+    const login = await request(app.port, { path: '/api/kaypal/login' });
+    assert.equal(login.status, 302);
+    const authorize = new URL(login.headers.location);
+    assert.equal(authorize.origin, `http://127.0.0.1:${mockPort}`);
+    assert.equal(authorize.pathname, '/api/oidc/authorize');
+    assert.equal(authorize.searchParams.get('response_type'), 'code');
+    assert.equal(authorize.searchParams.get('client_id'), APP_ID);
+    assert.equal(authorize.searchParams.get('redirect_uri'), `${PUBLIC_BASE}/api/kaypal/oidc/callback`);
+    assert.equal(authorize.searchParams.get('scope'), 'openid profile email');
+    assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+    const state = authorize.searchParams.get('state');
+    const challenge = authorize.searchParams.get('code_challenge');
+    assert.match(state, /^[A-Za-z0-9_-]{40,}$/);
+    assert.match(challenge, /^[A-Za-z0-9_-]{43}$/);
+
+    const callback = await request(app.port, {
+      path: `/api/kaypal/oidc/callback?code=oidc-code-owner&state=${encodeURIComponent(state)}`,
+    });
+    assert.equal(callback.status, 302);
+    assert.equal(callback.headers.location, '/');
+    assert.equal(mock.state.oidcTokenCalls, 1);
+    assert.equal(mock.state.browserExchanges, 1);
+    assert.equal(mock.state.lastApiKey, CREDENTIAL);
+    assert.equal(mock.state.lastOidcForm.client_id, APP_ID);
+    assert.equal(mock.state.lastOidcForm.redirect_uri, `${PUBLIC_BASE}/api/kaypal/oidc/callback`);
+    assert.equal(mock.state.lastOidcForm.code_verifier.length >= 43, true);
+    assert.equal(
+      crypto.createHash('sha256').update(mock.state.lastOidcForm.code_verifier).digest('base64url'),
+      challenge,
+      '回调提交的 code_verifier 必须匹配登录时下发的 PKCE challenge',
+    );
+    const cookie = cookieFromResponse(callback);
+    assert.match(cookie.header, /HttpOnly/);
+    assert.match(cookie.header, /Secure/);
+    assert.match(cookie.header, /SameSite=Lax/);
+
+    const boot = await request(app.port, { path: '/api/bootstrap', headers: { cookie: `oc_session=${cookie.value}` } });
+    assert.equal(boot.status, 200);
+    assert.equal(boot.json.context.mode, 'cloud');
+    assert.equal(boot.json.context.tenantId, 'tenant-oidc');
+    assert.equal(boot.json.context.user.crmRole, 'owner');
+
+    // state 一次性：重放回调被拒绝，且不再次换票
+    const replay = await request(app.port, {
+      path: `/api/kaypal/oidc/callback?code=oidc-code-owner&state=${encodeURIComponent(state)}`,
+    });
+    assert.equal(replay.status, 400);
+    assert.equal(mock.state.oidcTokenCalls, 1);
+
+    // 无组织/无权益账号返回脱敏提示页，不泄露 OIDC token
+    const loginNoTenant = await request(app.port, { path: '/api/kaypal/login' });
+    const stateNoTenant = new URL(loginNoTenant.headers.location).searchParams.get('state');
+    const noTenant = await request(app.port, {
+      path: `/api/kaypal/oidc/callback?code=oidc-code-no-tenant&state=${encodeURIComponent(stateNoTenant)}`,
+    });
+    assert.equal(noTenant.status, 403);
+    assert.match(noTenant.text, /尚未加入企业组织/);
+    assert.equal(noTenant.text.includes('oidc-token-no-tenant'), false);
+    assert.equal(noTenant.text.includes(CREDENTIAL), false);
+
+    // 前端未登录提示提供浏览器直接登录入口
+    const appJs = await request(app.port, { path: '/app.js' });
+    assert.equal(appJs.status, 200);
+    assert.match(appJs.text, /使用万象账号登录/);
+    assert.match(appJs.text, /\/api\/kaypal\/login/);
   } finally {
     await stopCrm(app);
     if (typeof mock.server.closeAllConnections === 'function') mock.server.closeAllConnections();
