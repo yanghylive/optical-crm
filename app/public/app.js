@@ -2108,11 +2108,13 @@ async function renderKnowledge() {
     { key: 'staff', title: '医生 · 销售 · 制作绩效', desc: '按人员汇总配镜单量、客户数和金额' },
     { key: 'followups', title: '回访与复查待办', desc: '逾期待办、未来 7 天到期、复查完成率与重点名单' },
     { key: 'details', title: '客户档案与配镜明细（64 个分片）', desc: '按客户编号稳定分片，可按客户姓名/来源/状态检索档案与历史配镜记录；首次同步较慢、占用向量额度最多' },
+    { key: 'datasets', title: '结构化数据表（CSV，供数据分析师）', desc: '客户主数据表与配镜明细表 CSV，供知识库「数据分析师」用 SQL 做 RFM 分层、复购、渠道与产品精确统计（默认不含手机号）' },
   ];
   const docKeyByOpt = { overview: 'crm-overview', trends: 'crm-trends', products: 'crm-products', customers: 'crm-customers', staff: 'crm-staff', followups: 'crm-followups' };
   const docsForOpt = (key) => {
     const docs = cfg.docs || [];
     if (key === 'details') return docs.filter((d) => String(d.key).startsWith('crm-details-'));
+    if (key === 'datasets') return docs.filter((d) => String(d.key).startsWith('crm-dataset-'));
     return docs.filter((d) => d.key === docKeyByOpt[key]);
   };
   function paint() {
@@ -2121,10 +2123,10 @@ async function renderKnowledge() {
     const optCards = optDefs.map((o) => {
       const ds = docsForOpt(o.key);
       const chars = ds.reduce((s, d) => s + Number(d.chars || 0), 0);
-      return `<label class="kb-opt ${o.key === 'details' ? 'kb-opt-wide' : ''}" for="kbOpt_${o.key}">
+      return `<label class="kb-opt ${(o.key === 'details' || o.key === 'datasets') ? 'kb-opt-wide' : ''}" for="kbOpt_${o.key}">
         <input type="checkbox" id="kbOpt_${o.key}" data-kb-opt="${o.key}" ${cfg.options[o.key] ? 'checked' : ''}>
         <span style="min-width:0">
-          <span class="kb-opt-title">${esc(o.title)} <span class="tag gray">${ds.length} 篇 · 约 ${kbFmtInt(chars)} 字</span></span>
+          <span class="kb-opt-title">${esc(o.title)} <span class="tag gray">${ds.length} ${o.key === 'datasets' ? '张' : '篇'} · 约 ${kbFmtInt(chars)} 字</span></span>
           <span class="kb-opt-desc" style="display:block">${esc(o.desc)}</span>
         </span>
       </label>`;
@@ -2206,7 +2208,7 @@ async function renderKnowledge() {
               </div>
               <div class="kb-step-text" style="margin-top:6px">保存后点「立即同步」（或创建时点「创建并立即同步」）。首次同步（尤其勾选客户档案与配镜明细时）需要几分钟；之后增量同步会很快。之后若修改了数据源设置，不会自动同步，需要再点一次「立即同步」。</div>
             </div></div>
-            <div class="kb-step"><div class="kb-step-no">5</div><div class="kb-step-body"><div class="kb-step-title">回到知识库对话，开始用 AI 分析</div><div class="kb-step-text">在知识库新建对话并选中包含 CRM 数据的知识库，粘贴下方示例问题即可。自动定时同步需要方圆知识库处于运行状态；如果长时间没打开知识库，打开后点一次「立即同步」。</div></div></div>
+            <div class="kb-step"><div class="kb-step-no">5</div><div class="kb-step-body"><div class="kb-step-title">回到知识库对话，开始用 AI 分析</div><div class="kb-step-text">在知识库新建对话并选中包含 CRM 数据的知识库，粘贴下方示例问题即可。经营汇总类问题用普通知识库问答；RFM 分层、复购明细、渠道对比等需要精确计算的问题，请在对话里选择「数据分析师」智能体（需已勾选「结构化数据表（CSV）」并完成同步）。自动定时同步需要方圆知识库处于运行状态；如果长时间没打开知识库，打开后点一次「立即同步」。</div></div></div>
           </div>
           <div class="kb-note" style="margin-top:12px">同步只新增和更新文档，不会自动删除：在 CRM 取消勾选某个板块或删除 CRM 数据后，知识库中已同步的旧文档会保留，需要在知识库的文档列表里手动删除（或删除该数据源后重新添加并同步）。</div>
           <div class="hint" style="margin-top:10px;line-height:1.65">如果知识库提示同步失败：先确认 CRM 授权没有暂停、订阅源地址完整、请求头值是最新的 Bearer 令牌，然后重试「立即同步」。同步失败不会删除知识库已有文档。知识库会自动重试失败的同步；如果在自动重试前后又手动点「立即同步」，两次同步可能短暂重叠，日志里偶发 <code>ingest_failed</code> 或部分文档未更新，稍等约 1 分钟或再点一次「立即同步」即可恢复，不会产生重复文档。</div>
@@ -2273,7 +2275,7 @@ async function renderKnowledge() {
       const selDocs = chosen.flatMap((o) => docsForOpt(o.key));
       const chars = selDocs.reduce((s, d) => s + Number(d.chars || 0), 0);
       const info = $('#kbSelInfo');
-      if (info) info.textContent = chosen.length ? `已选 ${chosen.length} 项 · ${selDocs.length} 篇 · 约 ${kbFmtInt(chars)} 字` : '至少选择一项';
+      if (info) info.textContent = chosen.length ? `已选 ${chosen.length} 项 · ${selDocs.length} 项内容 · 约 ${kbFmtInt(chars)} 字` : '至少选择一项';
     };
     updateSelInfo();
     $$('[data-kb-opt]').forEach((el) => el.addEventListener('change', updateSelInfo));

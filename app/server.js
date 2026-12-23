@@ -648,7 +648,7 @@ app.post('/api/logout', (req, res) => {
 
 app.use('/api', (req, res, next) => {
   if (req.path === '/login') return next(); // login 路由自身按 DEPLOY_MODE 拒绝/处理
-  if (req.path === '/kb/feed') return next(); // 知识库同步：只读订阅源用独立 Authorization: Bearer 令牌鉴权（按令牌解析租户）
+  if (req.path === '/kb/feed' || req.path.startsWith('/kb/dataset/')) return next(); // 知识库同步：只读订阅源与结构化数据表用独立 Authorization: Bearer 令牌鉴权（按令牌解析租户）
   if (DEPLOY_MODE === 'cloud') return cloudAuth(req, res, next);
   return standaloneAuth(req, res, next);
 });
@@ -678,7 +678,13 @@ app.post('/api/changePassword', (req, res) => {
 const KB_DOC_BUCKETS = 64;
 const KB_DEFAULT_OPTIONS = Object.freeze({
   overview: true, trends: true, products: true, customers: true,
-  staff: true, followups: true, details: true, includePhone: false,
+  staff: true, followups: true, details: true, datasets: true, includePhone: false,
+});
+/* 结构化数据表（CSV）：供知识库「数据分析师」用 SQL 做 RFM/复购/渠道等精确统计。
+ * CSV 不走 Markdown 分片，而是由知识库 RSS 数据源按同源文件下载入知识库。 */
+const KB_DATASET_FILES = Object.freeze({
+  'crm-customers.csv': 'crm-dataset-customers',
+  'crm-prescriptions.csv': 'crm-dataset-prescriptions',
 });
 const KB_QUESTIONS = [
   '根据 CRM 数据，总结门店整体经营情况：客户总数、配镜单数、累计消费金额、客单价和复购率，并指出最需要关注的问题。',
@@ -688,6 +694,7 @@ const KB_QUESTIONS = [
   '分析品类、产品类型、镜架品牌、镜片和价格带的销售结构，哪些产品贡献最大？',
   '总结回访和复查待办情况：哪些复查类型逾期最多？对门店下一步跟进有什么建议？',
   '请查询客户「张三」的客户档案和历史配镜记录（如该客户存在）。',
+  '请按 RFM 对客户做分层分析：每个分层的客户数、累计消费金额和占比分别是多少？再列出累计消费较高但超过半年未到店的客户，给出唤醒建议。',
 ];
 function kbState() {
   if (!db.knowledgeSync || typeof db.knowledgeSync !== 'object') {
@@ -1128,6 +1135,104 @@ function kbBuildDocs(optInput) {
   }
   return docs;
 }
+/* ---------------- 结构化数据表（CSV）生成 ---------------- */
+function kbCsvCell(v) {
+  const s = String(v == null ? '' : v);
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+function kbCsvText(columns, rows) {
+  const lines = [columns.join(',')];
+  for (const row of rows) lines.push(columns.map((col) => kbCsvCell(row[col])).join(','));
+  return lines.join('\r\n') + '\r\n';
+}
+function kbBuildDatasets(optInput) {
+  const o = { ...KB_DEFAULT_OPTIONS, ...(optInput || {}) };
+  if (!o.datasets) return [];
+  const today = todayISO();
+  const shop = (db.settings && db.settings.shopName) || '门店';
+  const customers = Array.isArray(db.customers) ? db.customers : [];
+  const prescriptions = Array.isArray(db.prescriptions) ? db.prescriptions : [];
+  const byCust = groupPrescriptionsByCustomer();
+  const cmap = buildCustMap();
+  const th = lifecycleThresholds();
+  const phoneOf = (c) => (o.includePhone ? String((c && c.phone) || '').trim() : '');
+  const customerRows = customers.map((c) => {
+    const ps = (byCust.get(c.id) || []).slice();
+    const st = custStats(c.id, byCust);
+    const score = rfmScores(ps, today);
+    return {
+      customer_id: c.id || '',
+      name: String(c.name || '').trim(),
+      gender: String(c.gender || '').trim(),
+      age: String(c.age == null ? '' : c.age).trim(),
+      phone: phoneOf(c),
+      school: String(c.school || '').trim(),
+      source: String(c.source || '').trim() || '未填写',
+      source_detail: String(c.sourceDetail || '').trim(),
+      remark: String(c.remark || '').trim(),
+      created_at: String(c.createdAt || '').slice(0, 10),
+      order_count: st.orderCount,
+      total_amount: Number(Number(st.totalAmount || 0).toFixed(2)),
+      last_visit_date: st.lastDate || '',
+      avg_order_amount: st.orderCount ? Number((Number(st.totalAmount || 0) / st.orderCount).toFixed(2)) : 0,
+      lifecycle_stage: computeStage(ps, today, th),
+      rfm_segment: rfmSegment(score),
+      rfm_r: score.R,
+      rfm_f: score.F,
+      rfm_m: score.M,
+      referred_by: c.referredBy ? (cmap.get(c.referredBy) || {}).name || '' : '',
+    };
+  }).sort((a, b) => String(a.customer_id).localeCompare(String(b.customer_id)) || String(a.name).localeCompare(String(b.name), 'zh-CN'));
+  const prescriptionRows = prescriptions.map((p) => {
+    const c = cmap.get(p.customerId) || {};
+    return {
+      record_id: p.id || '',
+      customer_id: p.customerId || '',
+      customer_name: String(c.name || '').trim(),
+      date: String(p.date || '').slice(0, 10),
+      amount: Number(p.amount || 0),
+      category: String(p.category || '').trim(),
+      product_type: inferProductType(p),
+      frame_brand: String(p.frame || '').trim(),
+      model: String(p.model || '').trim(),
+      lens: String(p.lens || '').trim(),
+      supplier: String(p.company || '').trim(),
+      doctor: String(p.doctor || '').trim(),
+      sales: String(p.sales || '').trim(),
+      maker: String(p.maker || '').trim(),
+      sph_r: String(p.sphR == null ? '' : p.sphR).trim(),
+      sph_l: String(p.sphL == null ? '' : p.sphL).trim(),
+      pd: String(p.pd == null ? '' : p.pd).trim(),
+      rpd: String(p.rpd == null ? '' : p.rpd).trim(),
+      lpd: String(p.lpd == null ? '' : p.lpd).trim(),
+      ph_r: String(p.phR == null ? '' : p.phR).trim(),
+      ph_l: String(p.phL == null ? '' : p.phL).trim(),
+      discard_cycle: String(p.discardCycle || '').trim(),
+      remark: String(p.remark || '').trim(),
+      customer_gender: String(c.gender || '').trim(),
+      customer_age: String(c.age == null ? '' : c.age).trim(),
+      customer_source: String(c.source || '').trim(),
+      customer_school: String(c.school || '').trim(),
+      customer_phone: phoneOf(c),
+    };
+  }).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.record_id).localeCompare(String(b.record_id)));
+  const customerColumns = ['customer_id', 'name', 'gender', 'age', 'phone', 'school', 'source', 'source_detail', 'remark', 'created_at', 'order_count', 'total_amount', 'last_visit_date', 'avg_order_amount', 'lifecycle_stage', 'rfm_segment', 'rfm_r', 'rfm_f', 'rfm_m', 'referred_by'];
+  const prescriptionColumns = ['record_id', 'customer_id', 'customer_name', 'date', 'amount', 'category', 'product_type', 'frame_brand', 'model', 'lens', 'supplier', 'doctor', 'sales', 'maker', 'sph_r', 'sph_l', 'pd', 'rpd', 'lpd', 'ph_r', 'ph_l', 'discard_cycle', 'remark', 'customer_gender', 'customer_age', 'customer_source', 'customer_school', 'customer_phone'];
+  const customerCsv = kbCsvText(customerColumns, customerRows);
+  const prescriptionCsv = kbCsvText(prescriptionColumns, prescriptionRows);
+  return [
+    {
+      key: 'crm-dataset-customers', group: '数据表', title: 'CRM客户主数据表（CSV）',
+      file: 'crm-customers.csv', body: customerCsv, rows: customerRows.length,
+      columns: customerColumns, hash: kbHash(customerCsv), chars: customerCsv.length,
+    },
+    {
+      key: 'crm-dataset-prescriptions', group: '数据表', title: 'CRM配镜明细表（CSV）',
+      file: 'crm-prescriptions.csv', body: prescriptionCsv, rows: prescriptionRows.length,
+      columns: prescriptionColumns, hash: kbHash(prescriptionCsv), chars: prescriptionCsv.length,
+    },
+  ];
+}
 function kbStampDocVersions(docs, s) {
   const nowMs = Date.now();
   const next = {};
@@ -1170,10 +1275,12 @@ function kbFeedError(res, status, message) {
 function kbConfigPayload(req) {
   const s = kbState();
   const docs = kbBuildDocs(s.options);
+  const datasets = kbBuildDatasets(s.options);
+  const allDocs = docs.concat(datasets);
   const base = kbBaseUrl(req);
   const canSeeFullToken = !!(req.crmContext && req.crmContext.crmRole === 'owner');
   const groups = {};
-  for (const d of docs) {
+  for (const d of allDocs) {
     const g = groups[d.group] || (groups[d.group] = { docCount: 0, chars: 0 });
     g.docCount += 1;
     g.chars += d.chars;
@@ -1188,9 +1295,9 @@ function kbConfigPayload(req) {
     baseUrl: base,
     options: { ...s.options },
     groups,
-    docCount: docs.length,
-    totalChars: docs.reduce((n, d) => n + d.chars, 0),
-    docs: docs.map((d) => ({ key: d.key, group: d.group, title: d.title, chars: d.chars })),
+    docCount: allDocs.length,
+    totalChars: allDocs.reduce((n, d) => n + d.chars, 0),
+    docs: allDocs.map((d) => ({ key: d.key, group: d.group, title: d.title, chars: d.chars, rows: d.rows || null })),
     lastFeedAt: s.lastFeedAt || '',
     feedCount: s.feedCount || 0,
     createdAt: s.createdAt || '',
@@ -1207,7 +1314,7 @@ function kbConfigPayload(req) {
       conflictStrategy: 'overwrite',
       conflictLabel: '覆盖更新',
       syncDeletions: false,
-      versionRequirement: '方圆知识库 0.9.4 及以上（已适配 0.9.5 界面）',
+      versionRequirement: '方圆知识库 0.9.4 及以上（结构化 CSV 数据表需支持同源文件订阅的最新运行时）',
     },
     questions: KB_QUESTIONS,
   };
@@ -1227,7 +1334,7 @@ app.post('/api/kb/sync/config', requireCrmPermission('kb.manage'), (req, res) =>
         next[k] = src[k];
       }
     }
-    if (!next.overview && !next.trends && !next.products && !next.customers && !next.staff && !next.followups && !next.details) {
+    if (!next.overview && !next.trends && !next.products && !next.customers && !next.staff && !next.followups && !next.details && !next.datasets) {
       return res.status(400).json({ error: '至少保留一项同步内容' });
     }
     if (JSON.stringify(next) !== JSON.stringify(s.options)) {
@@ -1299,13 +1406,15 @@ app.get('/api/kb/feed', (req, res) => {
         return kbFeedError(res, 401, 'unauthorized');
       }
       const docs = kbBuildDocs(s.options);
-      kbStampDocVersions(docs, s);
+      const datasets = kbBuildDatasets(s.options);
+      const allDocs = docs.concat(datasets);
+      kbStampDocVersions(allDocs, s);
       s.lastFeedAt = new Date().toISOString();
       s.feedCount = (s.feedCount || 0) + 1;
       saveDB();
       const base = kbBaseUrl(req);
       const shop = (db.settings && db.settings.shopName) || '门店';
-      const items = docs.map((d) => {
+      const mdItems = docs.map((d) => {
         const v = s.docVersions[d.key] || { updatedAt: new Date().toISOString() };
         const html = kbRenderFeedContentHtml(d).replace(/]]>/g, ']]]]><![CDATA[>');
         return [
@@ -1317,8 +1426,22 @@ app.get('/api/kb/feed', (req, res) => {
           `<content:encoded><![CDATA[${html}]]></content:encoded>`,
           '</item>',
         ].join('');
-      }).join('\n');
-      const lastMs = docs.reduce((max, d) => {
+      });
+      const datasetItems = datasets.map((d) => {
+        const v = s.docVersions[d.key] || { updatedAt: new Date().toISOString() };
+        const link = `${base}/api/kb/dataset/${encodeURIComponent(d.file)}`;
+        return [
+          '<item>',
+          `<title>${kbEsc(d.title)}</title>`,
+          `<guid isPermaLink="false">${kbEsc('crm:' + d.key.replace(/^crm-/, ''))}</guid>`,
+          `<link>${kbEsc(link)}</link>`,
+          `<pubDate>${new Date(v.updatedAt).toUTCString()}</pubDate>`,
+          `<description>${kbEsc('配镜 CRM 结构化数据表（CSV，' + d.rows + ' 行）：' + d.title)}</description>`,
+          '</item>',
+        ].join('');
+      });
+      const items = mdItems.concat(datasetItems).join('\n');
+      const lastMs = allDocs.reduce((max, d) => {
         const t = Date.parse((s.docVersions[d.key] || {}).updatedAt || '');
         return Number.isFinite(t) && t > max ? t : max;
       }, 0);
@@ -1339,6 +1462,45 @@ ${items}
     } catch (e) {
       console.error('[kb-sync] feed failed', e);
       kbFeedError(res, 500, 'feed generation failed');
+    }
+  });
+});
+
+/* 结构化数据表下载（知识库 RSS 连接器按订阅源里 <link> 指向的 .csv 同源抓取）。
+   鉴权与 /api/kb/feed 完全一致：Authorization: Bearer <只读令牌>，按令牌解析租户。 */
+app.get('/api/kb/dataset/:file', (req, res) => {
+  const presented = kbHeaderToken(req);
+  const tenantId = tenantStore.findTenantByKbToken(presented, kbTokenMatch);
+  if (!tenantId) {
+    if (DEPLOY_MODE === 'standalone') {
+      const s = kbState();
+      if (!s.enabled || !s.token) return kbFeedError(res, 403, 'knowledge sync is disabled');
+    }
+    res.set('WWW-Authenticate', 'Bearer realm="crm-knowledge"');
+    return kbFeedError(res, 401, 'unauthorized');
+  }
+  tenantStore.runWithTenant(tenantId, () => {
+    try {
+      const s = kbState();
+      if (!s.enabled || !s.token || !kbTokenMatch(presented, s.token)) {
+        res.set('WWW-Authenticate', 'Bearer realm="crm-knowledge"');
+        return kbFeedError(res, 401, 'unauthorized');
+      }
+      const file = String(req.params.file || '').trim().toLowerCase();
+      const datasetKey = KB_DATASET_FILES[file];
+      if (!datasetKey) return kbFeedError(res, 404, 'dataset not found');
+      if (!s.options.datasets) return kbFeedError(res, 403, 'dataset sync is disabled');
+      const ds = kbBuildDatasets(s.options).find((d) => d.key === datasetKey);
+      if (!ds) return kbFeedError(res, 404, 'dataset not found');
+      res.set('Content-Type', 'text/csv; charset=utf-8');
+      res.set('Content-Disposition', `inline; filename="${ds.file}"`);
+      res.set('Cache-Control', 'no-store');
+      res.set('X-Robots-Tag', 'noindex, nofollow');
+      res.set('Referrer-Policy', 'no-referrer');
+      res.send(ds.body);
+    } catch (e) {
+      console.error('[kb-sync] dataset failed', e);
+      kbFeedError(res, 500, 'dataset generation failed');
     }
   });
 });

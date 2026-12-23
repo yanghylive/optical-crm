@@ -145,6 +145,24 @@ test('standalone：原密码登录、Cookie 会话、Bearer 兼容、知识库�
     const feed = await request(app.port, { path: '/api/kb/feed', headers: { authorization: auth.json.authHeaderValue } });
     assert.equal(feed.status, 200);
     assert.match(feed.text, /<rss/);
+    assert.match(feed.text, /\/api\/kb\/dataset\/crm-customers\.csv/);
+    assert.match(feed.text, /crm:dataset-customers/);
+
+    // 结构化数据表：必须同样带 Bearer 令牌；默认不含手机号；CSV 表头固定
+    const csvNoAuth = await request(app.port, { path: '/api/kb/dataset/crm-customers.csv' });
+    assert.equal(csvNoAuth.status, 401);
+    const csv = await request(app.port, { path: '/api/kb/dataset/crm-customers.csv', headers: { authorization: auth.json.authHeaderValue } });
+    assert.equal(csv.status, 200);
+    assert.match(csv.headers['content-type'], /text\/csv/);
+    assert.match(csv.text.split('\r\n')[0], /^customer_id,name,gender,age,phone,/);
+    const csvLine = csv.text.split('\r\n').find((line) => line.includes('独立版客户')) || '';
+    assert.ok(csvLine, '客户 CSV 应包含刚创建的客户');
+    assert.equal(csv.text.includes('13800000000'), false, '默认不导出手机号');
+    const csvPres = await request(app.port, { path: '/api/kb/dataset/crm-prescriptions.csv', headers: { authorization: auth.json.authHeaderValue } });
+    assert.equal(csvPres.status, 200);
+    assert.match(csvPres.text.split('\r\n')[0], /^record_id,customer_id,customer_name,date,amount,/);
+    const csvMissing = await request(app.port, { path: '/api/kb/dataset/not-exist.csv', headers: { authorization: auth.json.authHeaderValue } });
+    assert.equal(csvMissing.status, 404);
 
     const logout = await request(app.port, { method: 'POST', path: '/api/logout', headers: { cookie: `oc_session=${cookie.value}` } });
     assert.equal(logout.status, 200);
@@ -424,6 +442,16 @@ test('cloud：launch 换票、租户 A/B 隔离、角色矩阵、撤销/权益/�
     assert.equal(feedB.text.includes('A门店'), false);
     const badFeed = await request(app.port, { path: '/api/kb/feed', headers: { authorization: 'Bearer not-a-real-token' } });
     assert.equal(badFeed.status, 401);
+    const csvA = await request(app.port, { path: '/api/kb/dataset/crm-customers.csv', headers: { authorization: authA.json.authHeaderValue } });
+    assert.equal(csvA.status, 200);
+    assert.match(csvA.text, /A客户/);
+    assert.equal(csvA.text.includes('B客户'), false, 'A 租户 CSV 不得含 B 租户客户');
+    const csvB = await request(app.port, { path: '/api/kb/dataset/crm-customers.csv', headers: { authorization: authB.json.authHeaderValue } });
+    assert.equal(csvB.status, 200);
+    assert.match(csvB.text, /B客户/);
+    assert.equal(csvB.text.includes('A客户'), false);
+    const badCsv = await request(app.port, { path: '/api/kb/dataset/crm-customers.csv', headers: { authorization: 'Bearer not-a-real-token' } });
+    assert.equal(badCsv.status, 401);
 
     // 撤销成员资格：下一次请求立刻 401 并销毁会话/清 Cookie
     mock.state.tokens.get('tok-staff-a').status = 'MEMBERSHIP_REVOKED';
